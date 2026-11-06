@@ -416,10 +416,17 @@ do_curl_duphandle(CurlObject *self, PyObject *Py_UNUSED(ignored))
         dup->opensocket_cb = Py_NewRef(self->opensocket_cb);
         curl_easy_setopt(dup->handle, CURLOPT_OPENSOCKETDATA, dup);
     }
-#if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 21, 7)
-    if (self->closesocket_cb != NULL) {
-        dup->closesocket_cb = Py_NewRef(self->closesocket_cb);
-        curl_easy_setopt(dup->handle, CURLOPT_CLOSESOCKETDATA, dup);
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    if (self->closesocket_owner != NULL) {
+        if (pycurl_curl_ensure_closesocket_owner(dup) != 0) {
+            curl_easy_setopt(dup->handle, CURLOPT_CLOSESOCKETFUNCTION, NULL);
+            curl_easy_setopt(dup->handle, CURLOPT_CLOSESOCKETDATA, NULL);
+            goto error;
+        }
+        pycurl_closesocket_owner_copy_cb(dup->closesocket_owner,
+                                         self->closesocket_owner);
+        curl_easy_setopt(dup->handle, CURLOPT_CLOSESOCKETDATA,
+                         dup->closesocket_owner);
     }
 #endif
     if (self->sockopt_cb != NULL) {
@@ -540,6 +547,35 @@ error:
 }
 
 
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+PYCURL_INTERNAL int
+pycurl_curl_ensure_closesocket_owner(CurlObject *self)
+{
+    if (self->closesocket_owner != NULL) {
+        return 0;
+    }
+    self->closesocket_owner = pycurl_closesocket_owner_new();
+    if (self->closesocket_owner == NULL) {
+        return -1;
+    }
+    if (self->multi_stack != NULL &&
+        pycurl_closesocket_owners_add(self->multi_stack->closesocket_owners,
+                                      self->closesocket_owner) != 0)
+    {
+        Py_CLEAR(self->closesocket_owner);
+        return -1;
+    }
+    if (self->share != NULL &&
+        share_join_closesocket_owner(self->share, self->closesocket_owner) != 0)
+    {
+        Py_CLEAR(self->closesocket_owner);
+        return -1;
+    }
+    return 0;
+}
+#endif
+
+
 /* util function shared by close() and clear() */
 PYCURL_INTERNAL void
 util_curl_xdecref(CurlObject *self, int flags, CURL *handle)
@@ -568,9 +604,6 @@ util_curl_xdecref(CurlObject *self, int flags, CURL *handle)
         Py_CLEAR(self->ioctl_cb);
         Py_CLEAR(self->seek_cb);
         Py_CLEAR(self->opensocket_cb);
-#if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 21, 7)
-        Py_CLEAR(self->closesocket_cb);
-#endif
         Py_CLEAR(self->sockopt_cb);
         Py_CLEAR(self->ssh_key_cb);
 #if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 84, 0)
@@ -678,6 +711,10 @@ static void
 util_easy_detach_from_multi(CurlObject *self, CURL *easy_handle)
 {
     CurlMultiObject *multi;
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    int scoped;
+    int previous = 0;
+#endif
 
     assert(self != NULL);
 
@@ -687,9 +724,20 @@ util_easy_detach_from_multi(CurlObject *self, CURL *easy_handle)
     }
 
     /* Allow threads because callbacks can be invoked */
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    scoped = pycurl_closesocket_owners_any(multi->closesocket_owners);
+    if (scoped) {
+        previous = pycurl_closesocket_teardown_enter(self->teardown);
+    }
+#endif
     PYCURL_BEGIN_ALLOW_THREADS_EASY
     (void) curl_multi_remove_handle(multi->multi_handle, easy_handle);
     PYCURL_END_ALLOW_THREADS_EASY
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    if (scoped) {
+        pycurl_closesocket_teardown_leave(previous);
+    }
+#endif
 
     if (multi->easy_object_refs != NULL && PySet_Discard(multi->easy_object_refs, (PyObject *)self) < 0) {
         PyErr_Clear();
@@ -701,6 +749,10 @@ static int
 util_curl_close(CurlObject *self)
 {
     CURL *handle;
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    int scoped;
+    int previous = 0;
+#endif
 
     /* Zero handle and thread-state to disallow any operations to be run
      * from now on */
@@ -727,14 +779,30 @@ util_curl_close(CurlObject *self)
     util_curl_xdecref(self, PYCURL_MEMGROUP_SHARE, handle);
 
     /* Cleanup curl handle - must be done without the gil */
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    scoped = self->closesocket_owner != NULL || self->closesocket_holds != NULL;
+    if (scoped) {
+        previous = pycurl_closesocket_teardown_enter(self->teardown);
+    }
+#endif
     PYCURL_BEGIN_ALLOW_THREADS
     curl_easy_cleanup(handle);
     PYCURL_END_ALLOW_THREADS
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    if (scoped) {
+        pycurl_closesocket_teardown_leave(previous);
+    }
+#endif
     self->handle = NULL;
     handle = NULL;
 
     /* Decref easy related objects */
     util_curl_xdecref(self, PYCURL_MEMGROUP_EASY, handle);
+
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    Py_CLEAR(self->closesocket_owner);
+    Py_CLEAR(self->closesocket_holds);
+#endif
 
     return PyErr_Occurred() ? -1 : 0;
 }
@@ -862,8 +930,9 @@ do_curl_traverse(CurlObject *self, visitproc visit, void *arg)
     VISIT(self->ioctl_cb);
     VISIT(self->seek_cb);
     VISIT(self->opensocket_cb);
-#if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 21, 7)
-    VISIT(self->closesocket_cb);
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    VISIT(self->closesocket_owner);
+    VISIT(self->closesocket_holds);
 #endif
     VISIT(self->sockopt_cb);
     VISIT(self->ssh_key_cb);
@@ -943,6 +1012,12 @@ do_curl_reset(CurlObject *self, PyObject *Py_UNUSED(ignored))
 
     /* Decref easy interface related objects */
     util_curl_xdecref(self, PYCURL_MEMGROUP_EASY, self->handle);
+
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    if (self->closesocket_owner != NULL) {
+        pycurl_closesocket_owner_set_cb(self->closesocket_owner, NULL);
+    }
+#endif
 
     res = util_curl_init(self);
     if (res < 0) {
