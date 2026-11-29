@@ -341,6 +341,35 @@ do_curl_setopt_blob(CurlObject *self, int option, PyObject *obj)
 
 
 static PyObject *
+do_curl_setopt_postfieldsize(CurlObject *self, curl_off_t size)
+{
+    CURLcode res;
+
+    if (self->postfields_obj != NULL) {
+        curl_off_t len = (curl_off_t)PyBytes_GET_SIZE(self->postfields_obj);
+
+        /* -1 makes libcurl use strlen(), which stops at the first NUL byte */
+        if (size == -1) {
+            size = len;
+        }
+        /* libcurl reads POSTFIELDSIZE bytes from the POST data without
+           checking them, so a larger size sends whatever memory follows it. */
+        if (size > len) {
+            PyErr_Format(PyExc_ValueError,
+                "POSTFIELDSIZE %lld exceeds the %lld bytes of POST data that are set",
+                (long long)size, (long long)len);
+            return NULL;
+        }
+    }
+    res = curl_easy_setopt(self->handle, CURLOPT_POSTFIELDSIZE_LARGE, size);
+    if (res != CURLE_OK) {
+        CURLERROR_RETVAL();
+    }
+    Py_RETURN_NONE;
+}
+
+
+static PyObject *
 do_curl_setopt_string_impl(CurlObject *self, int option, PyObject *obj)
 {
     char *str = NULL;
@@ -409,7 +438,6 @@ PYCURL_IGNORE_DEPRECATED_END
     case CURLOPT_FTP_ALTERNATIVE_TO_USER:
     case CURLOPT_SSH_PUBLIC_KEYFILE:
     case CURLOPT_SSH_PRIVATE_KEYFILE:
-    case CURLOPT_COPYPOSTFIELDS:
     case CURLOPT_SSH_HOST_PUBLIC_KEY_MD5:
 #if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 80, 0)
     case CURLOPT_SSH_HOST_PUBLIC_KEY_SHA256:
@@ -507,8 +535,14 @@ PYCURL_IGNORE_DEPRECATED_END
             return NULL;
         break;
     case CURLOPT_POSTFIELDS:
+    case CURLOPT_COPYPOSTFIELDS:
         if (PyText_AsStringAndSize(obj, &str, &len, &encoded_obj) != 0)
             return NULL;
+        /* The value is an immutable bytes object that is kept alive below, so
+           libcurl's copy would add nothing but its quirks: it copies a stale
+           POSTFIELDSIZE worth of bytes, and drops the copy when the size grows,
+           after which the body is read from stdin. */
+        option = CURLOPT_POSTFIELDS;
         /* automatically set POSTFIELDSIZE */
         if (len <= INT_MAX) {
             res = curl_easy_setopt(self->handle, CURLOPT_POSTFIELDSIZE, (long)len);
@@ -548,8 +582,7 @@ PYCURL_IGNORE_DEPRECATED_END
             Py_INCREF(store_obj);
         }
 
-        util_curl_xdecref(self, PYCURL_MEMGROUP_POSTFIELDS, self->handle);
-        self->postfields_obj = store_obj;
+        Py_XSETREF(self->postfields_obj, store_obj);
     } else {
         Py_XDECREF(encoded_obj);
     }
@@ -578,11 +611,17 @@ do_curl_setopt_int(CurlObject *self, int option, PyObject *obj)
         if (d == -1 && PyErr_Occurred()) {
             return NULL;
         }
+        if (option == CURLOPT_POSTFIELDSIZE) {
+            return do_curl_setopt_postfieldsize(self, (curl_off_t)d);
+        }
         res = curl_easy_setopt(self->handle, (CURLoption)option, (long)d);
     } else if (IS_OFF_T_OPTION(option)) {
         ld = PyLong_AsLongLong(obj);
         if (ld == -1 && PyErr_Occurred()) {
             return NULL;
+        }
+        if (option == CURLOPT_POSTFIELDSIZE_LARGE) {
+            return do_curl_setopt_postfieldsize(self, (curl_off_t)ld);
         }
         res = curl_easy_setopt(self->handle, (CURLoption)option, (curl_off_t)ld);
     } else {
