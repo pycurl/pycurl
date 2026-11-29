@@ -115,6 +115,14 @@ do_multi_new(PyTypeObject *subtype, PyObject *args, PyObject *kwds)
         return NULL;
     }
 
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    self->closesocket_owners = pycurl_closesocket_owners_new();
+    if (self->closesocket_owners == NULL) {
+        Py_DECREF(self);
+        return NULL;
+    }
+#endif
+
     /* Allocate libcurl multi handle */
     self->multi_handle = curl_multi_init();
     if (self->multi_handle == NULL) {
@@ -127,6 +135,21 @@ do_multi_new(PyTypeObject *subtype, PyObject *args, PyObject *kwds)
     return self;
 }
 
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+/* Phase for libcurl calls that close this multi's connections, or NONE when
+   no closesocket callback can be reached. */
+static int
+util_multi_closesocket_phase(CurlMultiObject *self)
+{
+    if (!pycurl_closesocket_owners_any(self->closesocket_owners)) {
+        return PYCURL_TEARDOWN_NONE;
+    }
+    return self->teardown == PYCURL_TEARDOWN_DEALLOC
+        ? PYCURL_TEARDOWN_DEALLOC : PYCURL_TEARDOWN_FINALIZING;
+}
+#endif
+
+
 static void
 util_multi_close(CurlMultiObject *self)
 {
@@ -136,10 +159,19 @@ util_multi_close(CurlMultiObject *self)
 
     if (self->multi_handle != NULL) {
         CURLM *multi_handle = self->multi_handle;
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+        int phase = util_multi_closesocket_phase(self);
+        int previous = phase ? pycurl_closesocket_teardown_enter(phase) : 0;
+#endif
         /* Allow threads because callbacks can be invoked */
         PYCURL_BEGIN_ALLOW_THREADS
         curl_multi_cleanup(multi_handle);
         PYCURL_END_ALLOW_THREADS
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+        if (phase) {
+            pycurl_closesocket_teardown_leave(previous);
+        }
+#endif
         self->multi_handle = NULL;
     }
 }
@@ -189,12 +221,22 @@ util_multi_detach_easies(CurlMultiObject *self, int close_handles, int swallow_e
             /* Removing a handle reports its final progress through a callback
              * of the easy, which this teardown cannot propagate either. */
             int easy_teardown = easy->teardown;
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+            /* Removing a running transfer closes its connection too. */
+            int phase = util_multi_closesocket_phase(self);
+            int previous = phase ? pycurl_closesocket_teardown_enter(phase) : 0;
+#endif
 
             easy->teardown = PYCURL_TEARDOWN_FINALIZING;
             PYCURL_BEGIN_ALLOW_THREADS
             (void)curl_multi_remove_handle(self->multi_handle, easy->handle);
             PYCURL_END_ALLOW_THREADS
             easy->teardown = easy_teardown;
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+            if (phase) {
+                pycurl_closesocket_teardown_leave(previous);
+            }
+#endif
         }
 
         easy_clear_multi_ref(easy, self);
@@ -227,6 +269,9 @@ util_multi_detach_and_close(CurlMultiObject *self, int close_handles,
         return -1;
     }
     util_multi_close(self);
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    Py_CLEAR(self->closesocket_owners);
+#endif
     if (self->socket_object_dict != NULL) {
         PyDict_Clear(self->socket_object_dict);
     }
@@ -292,6 +337,9 @@ do_multi_dealloc(CurlMultiObject *self)
     }
 
     Py_CLEAR(self->easy_object_refs);
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    Py_CLEAR(self->closesocket_owners);
+#endif
     util_multi_xdecref(self);
 
     CurlMulti_Type.tp_free(self);
@@ -353,6 +401,9 @@ do_multi_traverse(CurlMultiObject *self, visitproc visit, void *arg)
 
     VISIT(self->dict);
     VISIT(self->easy_object_refs);
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    VISIT(self->closesocket_owners);
+#endif
     VISIT(self->socket_object_dict);
     VISIT(self->t_cb);
     VISIT(self->s_cb);
@@ -1146,6 +1197,20 @@ do_multi_add_handle(CurlMultiObject *self, PyObject *args)
         (void) PySet_Discard(self->easy_object_refs, (PyObject *) obj);
         return NULL;
     }
+
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+    /* A share's connection can finish closing in this multi's shutdown list. */
+    if (pycurl_closesocket_owners_add(self->closesocket_owners,
+                                      obj->closesocket_owner) != 0 ||
+        (obj->share != NULL && obj->share->connect_shared &&
+         pycurl_closesocket_owners_add(self->closesocket_owners,
+                                       obj->share->closesocket_owners) != 0))
+    {
+        easy_clear_multi_ref(obj, self);
+        (void) PySet_Discard(self->easy_object_refs, (PyObject *) obj);
+        return NULL;
+    }
+#endif
 
     /* Allow threads because callbacks can be invoked */
     PYCURL_BEGIN_ALLOW_THREADS

@@ -381,24 +381,367 @@ verbose_error:
 }
 
 
-#if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 21, 7)
+#ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
+
+/* libcurl copies CURLOPT_CLOSESOCKETDATA into every connection it opens and
+   closes through that copy, which outlives the Curl object, so the callback is
+   handed this owner instead. CURLOPT_OPENSOCKETDATA and CURLOPT_SOCKOPTDATA
+   are never copied, so they keep passing the easy.
+   See https://curl.se/libcurl/c/CURLOPT_CLOSESOCKETFUNCTION.html */
+typedef struct {
+    PyObject_HEAD
+    pycurl_mutex_t lock;
+    PyObject *closesocket_cb;
+} CurlCloseSocketCbOwner;
+
+static PyTypeObject CurlCloseSocketCbOwner_Type;
+static PyTypeObject CurlCloseSocketOwners_Type;
+
+/* Teardown phase of the cleanup on this thread, which is where libcurl calls
+   fclosesocket. Per thread, since an owner can be reached from several pools. */
+static Py_tss_t closesocket_teardown_key = Py_tss_NEEDS_INIT;
+
+/* DEALLOC scopes PyThread_tss_set failed to store. While any is open,
+   callbacks are treated as DEALLOC. A lost FINALIZING only changes how errors
+   are reported. */
+static int closesocket_teardown_unstored;
+static pycurl_mutex_t closesocket_teardown_unstored_lock;
+
+static void
+closesocket_teardown_unstored_add(int delta)
+{
+    PYCURL_MUTEX_LOCK(&closesocket_teardown_unstored_lock);
+    closesocket_teardown_unstored += delta;
+    PYCURL_MUTEX_UNLOCK(&closesocket_teardown_unstored_lock);
+}
+
+static int
+closesocket_teardown_current(void)
+{
+    int unstored;
+
+    PYCURL_MUTEX_LOCK(&closesocket_teardown_unstored_lock);
+    unstored = closesocket_teardown_unstored;
+    PYCURL_MUTEX_UNLOCK(&closesocket_teardown_unstored_lock);
+    if (unstored > 0) {
+        return PYCURL_TEARDOWN_DEALLOC;
+    }
+    return (int)(intptr_t)PyThread_tss_get(&closesocket_teardown_key);
+}
+
+PYCURL_INTERNAL int
+pycurl_closesocket_teardown_enter(int phase)
+{
+    int previous = (int)(intptr_t)PyThread_tss_get(&closesocket_teardown_key);
+
+    if (phase > previous &&
+        PyThread_tss_set(&closesocket_teardown_key, (void *)(intptr_t)phase) != 0 &&
+        phase == PYCURL_TEARDOWN_DEALLOC)
+    {
+        closesocket_teardown_unstored_add(1);
+        return -1;
+    }
+    return previous;
+}
+
+PYCURL_INTERNAL void
+pycurl_closesocket_teardown_leave(int previous)
+{
+    if (previous < 0) {
+        closesocket_teardown_unstored_add(-1);
+    } else if ((int)(intptr_t)PyThread_tss_get(&closesocket_teardown_key) != previous) {
+        /* enter stored a value on this thread, so its slot already exists. */
+        (void)PyThread_tss_set(&closesocket_teardown_key, (void *)(intptr_t)previous);
+    }
+}
+
+static int
+closesocket_owner_traverse(CurlCloseSocketCbOwner *self, visitproc visit, void *arg)
+{
+    if (self->closesocket_cb != NULL) {
+        return visit(self->closesocket_cb, arg);
+    }
+    return 0;
+}
+
+static int
+closesocket_owner_clear(CurlCloseSocketCbOwner *self)
+{
+    Py_CLEAR(self->closesocket_cb);
+    return 0;
+}
+
+static void
+closesocket_owner_dealloc(CurlCloseSocketCbOwner *self)
+{
+    PyObject_GC_UnTrack(self);
+    Py_TRASHCAN_BEGIN(self, closesocket_owner_dealloc);
+    closesocket_owner_clear(self);
+#if PY_VERSION_HEX < 0x030D0000
+    if (self->lock) {
+        PyThread_free_lock(self->lock);
+        self->lock = NULL;
+    }
+#endif
+    Py_TYPE(self)->tp_free((PyObject *)self);
+    Py_TRASHCAN_END;
+}
+
+PYCURL_INTERNAL int
+pycurl_closesocket_owner_ready(void)
+{
+    if (PyThread_tss_create(&closesocket_teardown_key) != 0) {
+        PyErr_NoMemory();
+        return -1;
+    }
+#if PY_VERSION_HEX < 0x030D0000
+    if (closesocket_teardown_unstored_lock == NULL) {
+        closesocket_teardown_unstored_lock = PyThread_allocate_lock();
+        if (closesocket_teardown_unstored_lock == NULL) {
+            PyErr_NoMemory();
+            return -1;
+        }
+    }
+#endif
+    if (PyType_Ready(&CurlCloseSocketCbOwner_Type) < 0) {
+        return -1;
+    }
+    return PyType_Ready(&CurlCloseSocketOwners_Type);
+}
+
+PYCURL_INTERNAL PyObject *
+pycurl_closesocket_owner_new(void)
+{
+    CurlCloseSocketCbOwner *owner;
+
+    owner = (CurlCloseSocketCbOwner *)CurlCloseSocketCbOwner_Type.tp_alloc(
+        &CurlCloseSocketCbOwner_Type, 0);
+    if (owner == NULL) {
+        return NULL;
+    }
+    owner->closesocket_cb = NULL;
+#if PY_VERSION_HEX < 0x030D0000
+    owner->lock = PyThread_allocate_lock();
+    if (owner->lock == NULL) {
+        Py_DECREF(owner);
+        PyErr_NoMemory();
+        return NULL;
+    }
+#endif
+    return (PyObject *)owner;
+}
+
+PYCURL_INTERNAL void
+pycurl_closesocket_owner_set_cb(PyObject *op, PyObject *cb)
+{
+    CurlCloseSocketCbOwner *owner = (CurlCloseSocketCbOwner *)op;
+    PyObject *old;
+
+    PYCURL_MUTEX_LOCK(&owner->lock);
+    old = owner->closesocket_cb;
+    owner->closesocket_cb = Py_XNewRef(cb);
+    PYCURL_MUTEX_UNLOCK(&owner->lock);
+    Py_XDECREF(old);
+}
+
+PYCURL_INTERNAL void
+pycurl_closesocket_owner_copy_cb(PyObject *dst, PyObject *src)
+{
+    CurlCloseSocketCbOwner *owner = (CurlCloseSocketCbOwner *)src;
+    PyObject *cb;
+
+    PYCURL_MUTEX_LOCK(&owner->lock);
+    cb = Py_XNewRef(owner->closesocket_cb);
+    PYCURL_MUTEX_UNLOCK(&owner->lock);
+
+    pycurl_closesocket_owner_set_cb(dst, cb);
+    Py_XDECREF(cb);
+}
+
+static PyObject *
+closesocket_owner_acquire_cb(void *clientp)
+{
+    CurlCloseSocketCbOwner *owner = (CurlCloseSocketCbOwner *)clientp;
+    PyObject *cb;
+
+    PYCURL_MUTEX_LOCK(&owner->lock);
+    cb = Py_XNewRef(owner->closesocket_cb);
+    PYCURL_MUTEX_UNLOCK(&owner->lock);
+    return cb;
+}
+
+static PyTypeObject CurlCloseSocketCbOwner_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    "pycurl._CloseSocketCbOwner",         /* tp_name */
+    sizeof(CurlCloseSocketCbOwner),       /* tp_basicsize */
+    0,                                    /* tp_itemsize */
+    (destructor)closesocket_owner_dealloc, /* tp_dealloc */
+    0,                                    /* tp_print / tp_vectorcall_offset */
+    0,                                    /* tp_getattr */
+    0,                                    /* tp_setattr */
+    0,                                    /* tp_reserved / tp_as_async */
+    0,                                    /* tp_repr */
+    0,                                    /* tp_as_number */
+    0,                                    /* tp_as_sequence */
+    0,                                    /* tp_as_mapping */
+    0,                                    /* tp_hash */
+    0,                                    /* tp_call */
+    0,                                    /* tp_str */
+    0,                                    /* tp_getattro */
+    0,                                    /* tp_setattro */
+    0,                                    /* tp_as_buffer */
+    PYCURL_TYPE_FLAGS,                    /* tp_flags */
+    "Internal owner for the closesocket callback.", /* tp_doc */
+    (traverseproc)closesocket_owner_traverse, /* tp_traverse */
+    (inquiry)closesocket_owner_clear,     /* tp_clear */
+    0,                                    /* tp_richcompare */
+    0,                                    /* tp_weaklistoffset */
+    0,                                    /* tp_iter */
+    0,                                    /* tp_iternext */
+    0,                                    /* tp_methods */
+    0,                                    /* tp_members */
+    0,                                    /* tp_getset */
+    0,                                    /* tp_base */
+    0,                                    /* tp_dict */
+    0,                                    /* tp_descr_get */
+    0,                                    /* tp_descr_set */
+    0,                                    /* tp_dictoffset */
+    0,                                    /* tp_init */
+    PyType_GenericAlloc,                  /* tp_alloc */
+    0,                                    /* tp_new */
+    PyObject_GC_Del,                      /* tp_free */
+};
+
+/* Holds owners, or other containers (a share's, inside a multi's or a Curl's).
+   It has no tp_clear, so the GC can't free an owner a connection still uses,
+   and its set is untracked, so only this object reports the members. */
+typedef struct {
+    PyObject_HEAD
+    PyObject *items;
+} CurlCloseSocketOwners;
+
+static int
+closesocket_owners_traverse(CurlCloseSocketOwners *self, visitproc visit, void *arg)
+{
+    if (self->items == NULL) {
+        return 0;
+    }
+    return PySet_Type.tp_traverse(self->items, visit, arg);
+}
+
+static void
+closesocket_owners_dealloc(CurlCloseSocketOwners *self)
+{
+    PyObject_GC_UnTrack(self);
+    Py_TRASHCAN_BEGIN(self, closesocket_owners_dealloc);
+    Py_CLEAR(self->items);
+    Py_TYPE(self)->tp_free((PyObject *)self);
+    Py_TRASHCAN_END;
+}
+
+static PyTypeObject CurlCloseSocketOwners_Type = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    "pycurl._CloseSocketOwners",          /* tp_name */
+    sizeof(CurlCloseSocketOwners),        /* tp_basicsize */
+    0,                                    /* tp_itemsize */
+    (destructor)closesocket_owners_dealloc, /* tp_dealloc */
+    0,                                    /* tp_print / tp_vectorcall_offset */
+    0,                                    /* tp_getattr */
+    0,                                    /* tp_setattr */
+    0,                                    /* tp_reserved / tp_as_async */
+    0,                                    /* tp_repr */
+    0,                                    /* tp_as_number */
+    0,                                    /* tp_as_sequence */
+    0,                                    /* tp_as_mapping */
+    0,                                    /* tp_hash */
+    0,                                    /* tp_call */
+    0,                                    /* tp_str */
+    0,                                    /* tp_getattro */
+    0,                                    /* tp_setattro */
+    0,                                    /* tp_as_buffer */
+    PYCURL_TYPE_FLAGS,                    /* tp_flags */
+    "Internal set of closesocket owners.", /* tp_doc */
+    (traverseproc)closesocket_owners_traverse, /* tp_traverse */
+    0,                                    /* tp_clear */
+    0,                                    /* tp_richcompare */
+    0,                                    /* tp_weaklistoffset */
+    0,                                    /* tp_iter */
+    0,                                    /* tp_iternext */
+    0,                                    /* tp_methods */
+    0,                                    /* tp_members */
+    0,                                    /* tp_getset */
+    0,                                    /* tp_base */
+    0,                                    /* tp_dict */
+    0,                                    /* tp_descr_get */
+    0,                                    /* tp_descr_set */
+    0,                                    /* tp_dictoffset */
+    0,                                    /* tp_init */
+    PyType_GenericAlloc,                  /* tp_alloc */
+    0,                                    /* tp_new */
+    PyObject_GC_Del,                      /* tp_free */
+};
+
+PYCURL_INTERNAL PyObject *
+pycurl_closesocket_owners_new(void)
+{
+    CurlCloseSocketOwners *self;
+
+    self = (CurlCloseSocketOwners *)CurlCloseSocketOwners_Type.tp_alloc(
+        &CurlCloseSocketOwners_Type, 0);
+    if (self == NULL) {
+        return NULL;
+    }
+    self->items = PySet_New(NULL);
+    if (self->items == NULL) {
+        Py_DECREF(self);
+        return NULL;
+    }
+    PyObject_GC_UnTrack(self->items);
+    return (PyObject *)self;
+}
+
+PYCURL_INTERNAL int
+pycurl_closesocket_owners_add(PyObject *owners, PyObject *item)
+{
+    if (owners == NULL || item == NULL) {
+        return 0;
+    }
+    return PySet_Add(((CurlCloseSocketOwners *)owners)->items, item);
+}
+
+PYCURL_INTERNAL int
+pycurl_closesocket_owners_any(PyObject *owners)
+{
+    return owners != NULL && PySet_Size(((CurlCloseSocketOwners *)owners)->items) > 0;
+}
+
+/* Unlike the other easy callbacks this one uses the GIL-state API: it can fire
+   from a pool teardown with no perform() open on any handle, so there is no
+   thread state to find. */
 PYCURL_INTERNAL int
 closesocket_callback(void *clientp, curl_socket_t curlfd)
 {
     PyObject *arglist;
     PyObject *py_curlfd = NULL;
-    CurlObject *self;
+    PyObject *cb;
+    int teardown;
     int ret = 1;
     PyObject *ret_obj = NULL;
-    PYCURL_DECLARE_THREAD_STATE;
+    PyGILState_STATE gil_state;
 
-    self = (CurlObject *)clientp;
-
-    if (self->teardown == PYCURL_TEARDOWN_DEALLOC) {
+    if (Py_IsFinalizing()) {
         return pycurl_close_socket_fallback(curlfd);
     }
 
-    PYCURL_BEGIN_CALLBACK(closesocket_callback, pycurl_close_socket_fallback(curlfd));
+    gil_state = PyGILState_Ensure();
+
+    teardown = closesocket_teardown_current();
+    cb = closesocket_owner_acquire_cb(clientp);
+    if (cb == NULL || teardown == PYCURL_TEARDOWN_DEALLOC || PyErr_Occurred()) {
+        Py_XDECREF(cb);
+        PyGILState_Release(gil_state);
+        return pycurl_close_socket_fallback(curlfd);
+    }
 
     py_curlfd = PyLong_FromCurlSocket(curlfd);
     if (py_curlfd == NULL) {
@@ -410,7 +753,7 @@ closesocket_callback(void *clientp, curl_socket_t curlfd)
         goto verbose_error;
     }
 
-    ret_obj = PyObject_Call(self->closesocket_cb, arglist, NULL);
+    ret_obj = PyObject_Call(cb, arglist, NULL);
     Py_DECREF(arglist);
     if (callback_return_value_to_int(ret_obj, "closesocket", &ret) != 0) {
         /* The callback owns the socket once it has run. Closing it here
@@ -424,10 +767,12 @@ silent_error:
     ret = pycurl_close_socket_fallback(curlfd);
 done:
     Py_XDECREF(ret_obj);
-    pycurl_report_teardown_error(self->teardown, self->closesocket_cb);
-    PYCURL_END_CALLBACK(ret);
+    pycurl_report_teardown_error(teardown, cb);
+    Py_DECREF(cb);
+    PyGILState_Release(gil_state);
+    return ret;
 verbose_error:
-    print_callback_error_unless_teardown(self->teardown);
+    print_callback_error_unless_teardown(teardown);
     goto silent_error;
 }
 #endif
