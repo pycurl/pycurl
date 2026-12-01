@@ -7,10 +7,15 @@
 // static utility functions
 **************************************************************************/
 
+/* Links the easy in libcurl and registers it in one api_lock section. With the
+   link outside it, close() could free share_handle before libcurl links to it,
+   or count the easy out while libcurl already holds a reference. */
 PYCURL_INTERNAL int
-share_register_easy(CurlShareObject *share, CurlObject *easy)
+share_attach_easy(CurlShareObject *share, CurlObject *easy)
 {
     PyObject *wr;
+    CURLcode res = CURLE_OK;
+    int closed = 0;
 
     assert(share != NULL);
     assert(easy != NULL);
@@ -34,12 +39,17 @@ share_register_easy(CurlShareObject *share, CurlObject *easy)
     PYCURL_SHARE_API_LOCK(share);
 
     if (share->share_handle == NULL || share->easy_weakrefs == NULL) {
-        PyErr_SetString(ErrorObject, "CurlShare is closed");
+        closed = 1;
+        goto error;
+    }
+
+    res = curl_easy_setopt(easy->handle, CURLOPT_SHARE, share->share_handle);
+    if (res != CURLE_OK) {
         goto error;
     }
 
     if (PySet_Add(share->easy_weakrefs, wr) < 0) {
-        goto error;
+        goto detach;
     }
 
 #ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
@@ -54,17 +64,32 @@ share_register_easy(CurlShareObject *share, CurlObject *easy)
           pycurl_closesocket_owners_add(easy->multi_stack->closesocket_owners,
                                         share->closesocket_owners) != 0)))
     {
-        goto error;
+        (void)PySet_Discard(share->easy_weakrefs, wr);
+        goto detach;
     }
 #endif
 
+    /* Set under the lock too: close() drops registrations of easies whose
+       share field does not point back at it. */
+    PYCURL_EASY_SHARE_LOCK(easy);
+    easy->share = (CurlShareObject *)Py_NewRef(share);
+    PYCURL_EASY_SHARE_UNLOCK(easy);
     PYCURL_SHARE_API_UNLOCK(share);
     Py_DECREF(wr);
     return 0;
 
+detach:
+    (void)curl_easy_setopt(easy->handle, CURLOPT_SHARE, NULL);
 error:
     PYCURL_SHARE_API_UNLOCK(share);
     Py_DECREF(wr);
+    /* Raised after unlocking: creating the exception can run the GC, and a
+       finalizer could take api_lock. */
+    if (closed) {
+        PyErr_SetString(ErrorObject, "CurlShare is closed");
+    } else if (res != CURLE_OK) {
+        create_and_set_error_object(easy, (int)res);
+    }
     return -1;
 }
 
@@ -82,37 +107,84 @@ share_join_closesocket_owner(CurlShareObject *share, PyObject *owner)
     PYCURL_SHARE_API_UNLOCK(share);
     return res;
 }
+
+
+/* Returns a new reference, or NULL if the share does not pool connections.
+   A close() on another thread clears the container once it frees the
+   handle. */
+PYCURL_INTERNAL PyObject *
+share_get_closesocket_owners(CurlShareObject *share)
+{
+    PyObject *owners = NULL;
+
+    PYCURL_SHARE_API_LOCK(share);
+    if (share->share_handle != NULL && share->connect_shared) {
+        owners = Py_XNewRef(share->closesocket_owners);
+    }
+    PYCURL_SHARE_API_UNLOCK(share);
+    return owners;
+}
 #endif
 
 
-PYCURL_INTERNAL void
-share_unregister_easy(CurlShareObject *share, CurlObject *easy)
+PYCURL_INTERNAL CurlShareObject *
+easy_get_share(CurlObject *easy)
 {
-    PyObject *wr;
+    CurlShareObject *share;
 
-    assert(share != NULL);
-    assert(easy != NULL);
+    PYCURL_EASY_SHARE_LOCK(easy);
+    share = (CurlShareObject *)Py_XNewRef(easy->share);
+    PYCURL_EASY_SHARE_UNLOCK(easy);
+    return share;
+}
+
+
+/* Done in one api_lock section so that a close() on another thread neither
+   drops the same reference nor sees the easy unregistered while libcurl still
+   links it. */
+PYCURL_INTERNAL CURLcode
+share_detach_easy(CurlObject *easy, CURL *handle)
+{
+    CurlShareObject *share;
+    PyObject *wr;
+    CURLcode res = CURLE_OK;
+    int detached = 0;
+
+    share = easy_get_share(easy);
+    if (share == NULL) {
+        return CURLE_OK;
+    }
 
     wr = PyWeakref_NewRef((PyObject *)easy, NULL);
     if (wr == NULL) {
         PyErr_Clear();
-        return;
     }
 
     PYCURL_SHARE_API_LOCK(share);
-
-    if (share->easy_weakrefs == NULL) {
-        PYCURL_SHARE_API_UNLOCK(share);
-        Py_DECREF(wr);
-        return;
+    if (easy->share == share) {
+        if (handle != NULL) {
+            res = curl_easy_setopt(handle, CURLOPT_SHARE, NULL);
+        }
+        if (res == CURLE_OK) {
+            PYCURL_EASY_SHARE_LOCK(easy);
+            easy->share = NULL;
+            PYCURL_EASY_SHARE_UNLOCK(easy);
+            if (wr != NULL && share->easy_weakrefs != NULL &&
+                PySet_Discard(share->easy_weakrefs, wr) < 0)
+            {
+                PyErr_Clear();
+            }
+            detached = 1;
+        }
     }
-
-    if (PySet_Discard(share->easy_weakrefs, wr) < 0) {
-        PyErr_Clear();
-    }
-
     PYCURL_SHARE_API_UNLOCK(share);
-    Py_DECREF(wr);
+
+    Py_XDECREF(wr);
+    if (detached) {
+        Py_DECREF(share);
+    }
+    Py_DECREF(share);
+    return res;
 }
 
 
@@ -333,7 +405,8 @@ util_share_claim_handle(CurlShareObject *self)
 }
 
 
-static void
+/* Returns 0 when libcurl refused, and the handle was put back. */
+static int
 util_share_cleanup(CurlShareObject *self, CURLSH *share_handle, int phase)
 {
     int cleaned;
@@ -342,7 +415,7 @@ util_share_cleanup(CurlShareObject *self, CURLSH *share_handle, int phase)
 #endif
 
     if (share_handle == NULL) {
-        return;
+        return 1;
     }
 
 #ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
@@ -371,6 +444,7 @@ util_share_cleanup(CurlShareObject *self, CURLSH *share_handle, int phase)
         Py_CLEAR(self->closesocket_owners);
     }
 #endif
+    return cleaned;
 }
 
 
@@ -494,7 +568,9 @@ share_cleanup_and_count_live_easies(CurlShareObject *self)
 
                     if (self->detach_on_close && !performing) {
                         curl_easy_setopt(easy->handle, CURLOPT_SHARE, NULL);
+                        PYCURL_EASY_SHARE_LOCK(easy);
                         easy->share = NULL;
+                        PYCURL_EASY_SHARE_UNLOCK(easy);
                         Py_DECREF(self);
 
                         PyList_Append(to_remove, wr);
@@ -536,6 +612,7 @@ static PyObject *
 do_share_close(CurlShareObject *self, PyObject *Py_UNUSED(ignored))
 {
     int nlive;
+    int cleaned;
     CURLSH *share_handle = NULL;
 
     assert_share_state(self);
@@ -560,8 +637,15 @@ do_share_close(CurlShareObject *self, PyObject *Py_UNUSED(ignored))
         return NULL;
     }
 
-    util_share_cleanup(self, share_handle, PYCURL_TEARDOWN_FINALIZING);
+    /* An easy being deallocated has lost its registration before libcurl
+       unlinks it. */
+    cleaned = util_share_cleanup(self, share_handle, PYCURL_TEARDOWN_FINALIZING);
     if (PyErr_Occurred()) {
+        return NULL;
+    }
+    if (!cleaned) {
+        PyErr_SetString(ErrorObject,
+                        "cannot close CurlShare: libcurl reports it is still in use");
         return NULL;
     }
     Py_RETURN_NONE;

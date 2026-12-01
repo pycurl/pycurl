@@ -1,6 +1,7 @@
 #! /usr/bin/env python
 # vi:ts=4:et
 
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -352,6 +353,69 @@ def test_concurrent_api_calls_do_not_crash():
             f.result()
 
     s.close()
+
+
+needs_free_threading = pytest.mark.skipif(
+    getattr(sys, "_is_gil_enabled", lambda: True)(),
+    reason="the calls cannot interleave under the GIL",
+)
+
+
+def race(*fns):
+    barrier = threading.Barrier(len(fns))
+    outcomes = [None] * len(fns)
+
+    def attempt(i, fn):
+        barrier.wait()
+        try:
+            fn()
+            outcomes[i] = True
+        except pycurl.error:
+            outcomes[i] = False
+
+    threads = [threading.Thread(target=attempt, args=(i, fn)) for i, fn in enumerate(fns)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return outcomes
+
+
+@needs_free_threading
+@pytest.mark.parametrize("detach_on_close", [True, False])
+def test_close_racing_setopt_share_is_consistent(detach_on_close):
+    for _ in range(2000):
+        with pycurl.CurlShare(detach_on_close=detach_on_close) as s, pycurl.Curl() as c:
+            s.setopt(pycurl.SH_SHARE, pycurl.LOCK_DATA_DNS)
+            closed, attached = race(s.close, lambda: c.setopt(pycurl.SHARE, s))
+
+            assert closed == s.closed
+            assert (c.share() is s) == (attached and not s.closed)
+            if not detach_on_close:
+                assert closed != attached
+
+
+@needs_free_threading
+@pytest.mark.parametrize(
+    "detach",
+    [
+        pytest.param(lambda c: c.setopt(pycurl.SHARE, None), id="setopt_none"),
+        pytest.param(lambda c: c.unsetopt(pycurl.SHARE), id="unsetopt"),
+        pytest.param(lambda c: c.close(), id="close"),
+    ],
+)
+def test_close_racing_curl_detach_drops_share_once(detach):
+    for _ in range(2000):
+        s = pycurl.CurlShare()
+        s.setopt(pycurl.SH_SHARE, pycurl.LOCK_DATA_DNS)
+        refcount = sys.getrefcount(s)
+        with pycurl.Curl() as c:
+            c.setopt(pycurl.SHARE, s)
+            closed, _ = race(s.close, lambda: detach(c))
+
+            assert closed and s.closed
+            assert c.share() is None
+            assert sys.getrefcount(s) == refcount
 
 
 @util.min_libcurl(7, 57, 0)
