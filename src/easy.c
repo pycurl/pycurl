@@ -551,6 +551,9 @@ error:
 PYCURL_INTERNAL int
 pycurl_curl_ensure_closesocket_owner(CurlObject *self)
 {
+    CurlShareObject *share;
+    int rc = 0;
+
     if (self->closesocket_owner != NULL) {
         return 0;
     }
@@ -565,9 +568,12 @@ pycurl_curl_ensure_closesocket_owner(CurlObject *self)
         Py_CLEAR(self->closesocket_owner);
         return -1;
     }
-    if (self->share != NULL &&
-        share_join_closesocket_owner(self->share, self->closesocket_owner) != 0)
-    {
+    share = easy_get_share(self);
+    if (share != NULL) {
+        rc = share_join_closesocket_owner(share, self->closesocket_owner);
+        Py_DECREF(share);
+    }
+    if (rc != 0) {
         Py_CLEAR(self->closesocket_owner);
         return -1;
     }
@@ -640,12 +646,12 @@ util_curl_xdecref(CurlObject *self, int flags, CURL *handle)
     }
 
     if (flags & PYCURL_MEMGROUP_SHARE) {
-        /* Decrement refcount for share objects. */
-        if (self->share != NULL) {
+        if (self->teardown != PYCURL_TEARDOWN_DEALLOC) {
+            (void)share_detach_easy(self, handle);
+        } else if (self->share != NULL) {
+            /* No api_lock: close() cannot reach an easy being deallocated,
+               and the thread deallocating it may hold that lock. */
             CurlShareObject *share = self->share;
-            if (self->teardown != PYCURL_TEARDOWN_DEALLOC) {
-                share_unregister_easy(share, self);
-            }
             self->share = NULL;
             if (handle != NULL) {
                 curl_easy_setopt(handle, CURLOPT_SHARE, NULL);
@@ -1096,19 +1102,22 @@ do_curl_multi(CurlObject *self, PyObject *Py_UNUSED(ignored))
 static PyObject *
 do_curl_share(CurlObject *self, PyObject *Py_UNUSED(ignored))
 {
+    CurlShareObject *share;
+
     assert_curl_state(self);
 
-    if (self->share == NULL) {
+    share = easy_get_share(self);
+    if (share == NULL) {
         Py_RETURN_NONE;
     }
 
-    if (!PyObject_IsInstance((PyObject *)self->share, (PyObject *)p_CurlShare_Type)) {
+    if (!PyObject_IsInstance((PyObject *)share, (PyObject *)p_CurlShare_Type)) {
+        Py_DECREF(share);
         PyErr_SetString(PyExc_TypeError, "share object is not a CurlShare");
         return NULL;
     }
 
-    Py_INCREF(self->share);
-    return (PyObject *)self->share;
+    return (PyObject *)share;
 }
 
 
