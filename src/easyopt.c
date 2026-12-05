@@ -42,7 +42,6 @@ static PyObject *
 util_curl_unsetopt(CurlObject *self, int option)
 {
     int res;
-    CurlShareObject *share;
 
 #define SETOPT2(o,x) \
     if ((res = curl_easy_setopt(self->handle, (o), (x))) != CURLE_OK) goto error
@@ -68,13 +67,8 @@ util_curl_unsetopt(CurlObject *self, int option)
     switch (option)
     {
     case CURLOPT_SHARE:
-        share = self->share;
-        SETOPT((CURLSH *) NULL);
-        if (share != NULL) {
-            share_unregister_easy(share, self);
-            Py_DECREF(share);
-            self->share = NULL;
-        }
+        if ((res = share_detach_easy(self, self->handle)) != CURLE_OK)
+            goto error;
         break;
     case CURLOPT_INFILESIZE:
         SETOPT((long) -1);
@@ -1238,42 +1232,26 @@ do_curl_setopt_share(CurlObject *self, PyObject *obj)
     CurlShareObject *share;
     int res;
 
-    if (self->share == NULL && (obj == NULL || obj == Py_None))
+    if (obj == NULL || obj == Py_None) {
+        res = share_detach_easy(self, self->handle);
+        if (res != CURLE_OK) {
+            CURLERROR_RETVAL();
+        }
         Py_RETURN_NONE;
+    }
 
-    if (self->share) {
-        if (obj != Py_None) {
-            PyErr_SetString(ErrorObject, "Curl object already sharing. Unshare first.");
-            return NULL;
-        }
-        else {
-            share = self->share;
-            res = curl_easy_setopt(self->handle, CURLOPT_SHARE, NULL);
-            if (res != CURLE_OK) {
-                CURLERROR_RETVAL();
-            }
-            share_unregister_easy(share, self);
-            self->share = NULL;
-            Py_DECREF(share);
-            Py_RETURN_NONE;
-        }
+    share = easy_get_share(self);
+    if (share != NULL) {
+        Py_DECREF(share);
+        PyErr_SetString(ErrorObject, "Curl object already sharing. Unshare first.");
+        return NULL;
     }
     if (!PyObject_TypeCheck(obj, p_CurlShare_Type)) {
         PyErr_SetString(PyExc_TypeError, "invalid arguments to setopt");
         return NULL;
     }
     share = (CurlShareObject*)obj;
-    res = curl_easy_setopt(self->handle, CURLOPT_SHARE, share->share_handle);
-    if (res != CURLE_OK) {
-        CURLERROR_RETVAL();
-    }
-    self->share = share;
-    Py_INCREF(share);
-
-    if (share_register_easy(share, self) < 0) {
-        curl_easy_setopt(self->handle, CURLOPT_SHARE, NULL);
-        self->share = NULL;
-        Py_DECREF(share);
+    if (share_attach_easy(share, self) < 0) {
         return NULL;
     }
 

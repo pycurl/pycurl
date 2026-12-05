@@ -68,6 +68,14 @@ typedef PyThread_type_lock pycurl_mutex_t;
 #  define PYCURL_MUTEX_UNLOCK(p) PyThread_release_lock(*(p))
 #endif
 
+#ifdef Py_GIL_DISABLED
+#  define PYCURL_EASY_SHARE_LOCK(e)   PYCURL_MUTEX_LOCK(&(e)->share_lock)
+#  define PYCURL_EASY_SHARE_UNLOCK(e) PYCURL_MUTEX_UNLOCK(&(e)->share_lock)
+#else
+#  define PYCURL_EASY_SHARE_LOCK(e)   ((void)0)
+#  define PYCURL_EASY_SHARE_UNLOCK(e) ((void)0)
+#endif
+
 #define PYCURL_INTERNAL
 
 #if defined(WIN32)
@@ -512,6 +520,11 @@ typedef struct CurlObject {
     PyObject *multi_weakref;
     struct CurlMultiObject *multi_stack;
     struct CurlShareObject *share;
+#ifdef Py_GIL_DISABLED
+    /* Guards share against CurlShare.close() on another thread, which can
+       drop the reference. Written under the share's api_lock as well. */
+    pycurl_mutex_t share_lock;
+#endif
     struct CurlHttppostObject *httppost;
 #ifdef HAVE_CURL_MIME
     PyObject *mimepost_obj;
@@ -913,10 +926,12 @@ hstswrite_callback(CURL *easy, struct curl_hstsentry *e,
 PYCURL_INTERNAL struct curl_slist *
 pycurl_list_or_tuple_to_slist(int which, PyObject *obj, Py_ssize_t len);
 
-PYCURL_INTERNAL int share_register_easy(struct CurlShareObject *share, struct CurlObject *easy);
-PYCURL_INTERNAL void share_unregister_easy(struct CurlShareObject *share, struct CurlObject *easy);
+PYCURL_INTERNAL int share_attach_easy(struct CurlShareObject *share, struct CurlObject *easy);
+PYCURL_INTERNAL struct CurlShareObject *easy_get_share(struct CurlObject *easy);
+PYCURL_INTERNAL CURLcode share_detach_easy(struct CurlObject *easy, CURL *handle);
 #ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
 PYCURL_INTERNAL int share_join_closesocket_owner(struct CurlShareObject *share, PyObject *owner);
+PYCURL_INTERNAL PyObject *share_get_closesocket_owners(struct CurlShareObject *share);
 #endif
 
 /* Type objects */

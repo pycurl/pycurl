@@ -115,6 +115,13 @@ def only_libssh2(fn):
     )(fn)
 
 
+def only_free_threading(fn):
+    return pytest.mark.skipif(
+        getattr(sys, "_is_gil_enabled", lambda: True)(),
+        reason="needs free threading",
+    )(fn)
+
+
 def only_ssl_backends(*backends):
     import pycurl
 
