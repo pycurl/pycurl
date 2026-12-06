@@ -1,6 +1,7 @@
 #! /usr/bin/env python
 # vi:ts=4:et
 
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -352,6 +353,96 @@ def test_concurrent_api_calls_do_not_crash():
             f.result()
 
     s.close()
+
+
+class Racer:
+    """Runs two calls at the same time. The threads are reused because
+    starting two per round costs more than the round itself."""
+
+    def __init__(self):
+        self._start = threading.Barrier(3)
+        self._done = threading.Barrier(3)
+        self._fns = [None, None]
+        self._outcomes = [None, None]
+        self._threads = [threading.Thread(target=self._work, args=(i,)) for i in range(2)]
+
+    def __enter__(self):
+        for t in self._threads:
+            t.start()
+        return self
+
+    def __exit__(self, *exc_info):
+        self._start.abort()
+        self._done.abort()
+        for t in self._threads:
+            t.join()
+
+    def _work(self, i):
+        try:
+            while True:
+                self._start.wait()
+                try:
+                    self._fns[i]()
+                    self._outcomes[i] = True
+                except pycurl.error:
+                    self._outcomes[i] = False
+                except BaseException as e:
+                    self._outcomes[i] = e
+                self._done.wait()
+        except threading.BrokenBarrierError:
+            pass
+
+    def __call__(self, fn0, fn1):
+        self._fns[:] = [fn0, fn1]
+        self._start.wait()
+        self._done.wait()
+        # Drop the calls before returning: they can hold the share, whose
+        # references a test may count.
+        self._fns[:] = [None, None]
+        outcomes, self._outcomes = self._outcomes, [None, None]
+        for outcome in outcomes:
+            if isinstance(outcome, BaseException):
+                raise outcome
+        return outcomes
+
+
+@util.only_free_threading
+@pytest.mark.parametrize("detach_on_close", [True, False])
+def test_close_racing_setopt_share_is_consistent(detach_on_close):
+    with Racer() as race:
+        for _ in range(2000):
+            with pycurl.CurlShare(detach_on_close=detach_on_close) as s, pycurl.Curl() as c:
+                s.setopt(pycurl.SH_SHARE, pycurl.LOCK_DATA_DNS)
+                closed, attached = race(s.close, lambda: c.setopt(pycurl.SHARE, s))
+
+                assert closed == s.closed
+                assert (c.share() is s) == (attached and not s.closed)
+                if not detach_on_close:
+                    assert closed != attached
+
+
+@util.only_free_threading
+@pytest.mark.parametrize(
+    "detach",
+    [
+        pytest.param(lambda c: c.setopt(pycurl.SHARE, None), id="setopt_none"),
+        pytest.param(lambda c: c.unsetopt(pycurl.SHARE), id="unsetopt"),
+        pytest.param(lambda c: c.close(), id="close"),
+    ],
+)
+def test_close_racing_curl_detach_drops_share_once(detach):
+    with Racer() as race:
+        for _ in range(2000):
+            s = pycurl.CurlShare()
+            s.setopt(pycurl.SH_SHARE, pycurl.LOCK_DATA_DNS)
+            refcount = sys.getrefcount(s)
+            with pycurl.Curl() as c:
+                c.setopt(pycurl.SHARE, s)
+                closed, _ = race(s.close, lambda: detach(c))
+
+                assert closed and s.closed
+                assert c.share() is None
+                assert sys.getrefcount(s) == refcount
 
 
 @util.min_libcurl(7, 57, 0)

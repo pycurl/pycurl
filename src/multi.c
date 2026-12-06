@@ -1199,16 +1199,28 @@ do_multi_add_handle(CurlMultiObject *self, PyObject *args)
     }
 
 #ifdef HAVE_CURLOPT_CLOSESOCKETFUNCTION
-    /* A share's connection can finish closing in this multi's shutdown list. */
-    if (pycurl_closesocket_owners_add(self->closesocket_owners,
-                                      obj->closesocket_owner) != 0 ||
-        (obj->share != NULL && obj->share->connect_shared &&
-         pycurl_closesocket_owners_add(self->closesocket_owners,
-                                       obj->share->closesocket_owners) != 0))
     {
-        easy_clear_multi_ref(obj, self);
-        (void) PySet_Discard(self->easy_object_refs, (PyObject *) obj);
-        return NULL;
+        CurlShareObject *share = easy_get_share(obj);
+        PyObject *share_owners = NULL;
+        int rc;
+
+        if (share != NULL) {
+            share_owners = share_get_closesocket_owners(share);
+            Py_DECREF(share);
+        }
+        /* A share's connection can finish closing in this multi's shutdown list. */
+        rc = pycurl_closesocket_owners_add(self->closesocket_owners,
+                                           obj->closesocket_owner);
+        if (rc == 0) {
+            rc = pycurl_closesocket_owners_add(self->closesocket_owners,
+                                               share_owners);
+        }
+        Py_XDECREF(share_owners);
+        if (rc != 0) {
+            easy_clear_multi_ref(obj, self);
+            (void) PySet_Discard(self->easy_object_refs, (PyObject *) obj);
+            return NULL;
+        }
     }
 #endif
 
