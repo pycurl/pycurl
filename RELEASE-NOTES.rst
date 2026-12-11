@@ -1,6 +1,16 @@
 Release Notes
 =============
 
+PycURL 7.49.1 - 2026-12-10
+--------------------------
+
+This release updates the bundled libcurl in the binary wheels to 8.24.0 and
+picks up the latest libssh2 security fixes.  It also fixes two free-threaded
+CurlShare races, prevents POSTFIELDSIZE from reading past the POST data,
+keeps the closesocket callback working for connections still pooled after
+their Curl is closed, and fixes cainfo/capath autodetection on Fedora 44 and
+later.
+
 PycURL 7.49.0 - 2026-10-26
 --------------------------
 

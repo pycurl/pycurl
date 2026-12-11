@@ -1,3 +1,12 @@
+Version 7.49.1 [requires libcurl-7.19.0 or better] - 2026-12-10
+---------------------------------------------------------------
+
+        * Fix a free-threaded deadlock when a Curl attached to a share is deallocated (patch by Jorge Rocamora)
+        * Fix autodetection of cainfo/capath on Fedora 44+ (patch by spike)
+        * Prevent POSTFIELDSIZE from reading past the POST data (patch by Scott Talbert)
+        * Keep the closesocket callback alive while its connection is used (patch by Jorge Rocamora)
+        * Fix CurlShare.close() racing a Curl attaching or detaching on free-threaded builds (patch by Scott Talbert)
+
 Version 7.49.0 [requires libcurl-7.19.0 or better] - 2026-10-26
 ---------------------------------------------------------------
 
