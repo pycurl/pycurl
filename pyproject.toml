@@ -115,10 +115,9 @@ environment.VCPKG_TRIPLET = "arm64-linux-dynamic"
 
 [tool.cibuildwheel.macos]
 before-all = [
-    "if ! which mono >/dev/null 2>&1; then brew install mono; fi",
     "[ -d \"$VCPKG_ROOT\" ] || git clone --depth 1 https://github.com/microsoft/vcpkg.git \"$VCPKG_ROOT\"",
     "$VCPKG_ROOT/bootstrap-vcpkg.sh",
-    "brew install autoconf autoconf-archive automake libtool",
+    "HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 brew install autoconf autoconf-archive automake libtool",
     "vcpkg install curl[brotli,core,http2,http3,openssl,psl,ssh,websockets] --triplet=$VCPKG_TRIPLET",
 ]
 before-test = [
