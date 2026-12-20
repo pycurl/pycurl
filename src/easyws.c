@@ -4,21 +4,34 @@
 
 #include <errno.h>
 
+/* curl_ws_recv() takes a pointer to a const frame since 8.2.0 */
+#if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(8, 2, 0)
+typedef const struct curl_ws_frame pycurl_ws_frame_t;
+#else
+typedef struct curl_ws_frame pycurl_ws_frame_t;
+#endif
+
 /* Build a WsFrame namedtuple snapshot from a libcurl frame struct.
+   len is the size of the current chunk, as pycurl knows it. libcurl has no
+   such field before 7.88.0, and sets it in the write callback only since
+   8.1.0.
    Returns None if meta is NULL, a new reference to a WsFrame otherwise.
    The libcurl-owned pointer is never stored past this call. */
 static PyObject *
-build_ws_frame(const struct curl_ws_frame *meta)
+build_ws_frame(const struct curl_ws_frame *meta, size_t len)
 {
     if (meta == NULL) {
         Py_RETURN_NONE;
     }
+#if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(8, 1, 0)
+    len = meta->len;
+#endif
     return PyObject_CallFunction(ws_frame_type, "iiKKK",
         meta->age,
         meta->flags,
         (unsigned long long)meta->offset,
         (unsigned long long)meta->bytesleft,
-        (unsigned long long)meta->len);
+        (unsigned long long)len);
 }
 
 static int
@@ -35,7 +48,7 @@ check_ws_curl_state(const CurlObject *self, int allow_write_callback,
     callback_state = pycurl_get_thread_state(self);
     if (callback_state != NULL) {
         if (allow_write_callback
-            && self->ws_write_cb_running
+            && self->ws_write_cb_len > 0
             && PyThreadState_Get() == callback_state) {
             return 0;
         }
@@ -255,7 +268,7 @@ do_curl_ws_recv(CurlObject *self, PyObject *args)
 {
     Py_ssize_t buflen;
     size_t recvd = 0;
-    const struct curl_ws_frame *meta = NULL;
+    pycurl_ws_frame_t *meta = NULL;
     CURLcode res;
     PyObject *data = NULL, *frame = NULL, *tuple = NULL;
 #if PY_VERSION_HEX >= 0x030F0000
@@ -336,7 +349,7 @@ do_curl_ws_recv(CurlObject *self, PyObject *args)
     }
 #endif
 
-    frame = build_ws_frame(meta);
+    frame = build_ws_frame(meta, recvd);
     if (frame == NULL) { Py_DECREF(data); return NULL; }
     tuple = PyTuple_Pack(2, data, frame);
     Py_DECREF(data); Py_DECREF(frame);
@@ -353,7 +366,7 @@ do_curl_ws_recv_into(CurlObject *self, PyObject *args, PyObject *kwds)
     Py_ssize_t buflen;
     Py_ssize_t recvlen = 0;
     size_t recvd = 0;
-    const struct curl_ws_frame *meta = NULL;
+    pycurl_ws_frame_t *meta = NULL;
     CURLcode res;
     PyObject *frame, *tuple;
 
@@ -396,7 +409,7 @@ do_curl_ws_recv_into(CurlObject *self, PyObject *args, PyObject *kwds)
         return NULL;
     }
 
-    frame = build_ws_frame(meta);
+    frame = build_ws_frame(meta, recvd);
     if (frame == NULL) return NULL;
     tuple = Py_BuildValue("(nN)", (Py_ssize_t)recvd, frame);
     return tuple;
@@ -413,7 +426,7 @@ do_curl_ws_meta(CurlObject *self, PyObject *Py_UNUSED(ignored))
         return NULL;
     }
     meta = curl_ws_meta(self->handle);
-    return build_ws_frame(meta);
+    return build_ws_frame(meta, (size_t)self->ws_write_cb_len);
 }
 
 /* --------------- ws_close --------------- */

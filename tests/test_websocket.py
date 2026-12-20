@@ -120,6 +120,7 @@ def test_roundtrip(connected, payload, flag):
     assert data == payload
     assert meta.flags & flag
     assert meta.bytesleft == 0
+    assert meta.len == len(payload)
 
 
 def test_recv_into_bytearray(connected):
@@ -128,6 +129,7 @@ def test_recv_into_bytearray(connected):
     n, meta = _recv_into(connected, buf)
     assert bytes(buf[:n]) == b"abcdef"
     assert meta.flags & pycurl.WS_TEXT
+    assert meta.len == n
 
 
 def test_recv_into_memoryview_slice(connected):
@@ -210,7 +212,7 @@ def test_send_on_closed_handle_raises():
     "data, expected_flag, expected_bytes",
     [
         ("hello", pycurl.WS_TEXT, b"hello"),
-        ("héllo", pycurl.WS_TEXT, "héllo".encode("utf-8")),
+        ("héllo", pycurl.WS_TEXT, "héllo".encode()),
         (b"\x00\xff\x10", pycurl.WS_BINARY, b"\x00\xff\x10"),
         (bytearray(b"abc"), pycurl.WS_BINARY, b"abc"),
         (memoryview(b"mview"), pycurl.WS_BINARY, b"mview"),
@@ -319,7 +321,7 @@ def test_ws_close_empty(connected):
         (1000, None, "utf-8", b"\x03\xe8"),
         (1001, "going away", "utf-8", b"\x03\xe9going away"),
         (1011, b"internal error", "utf-8", b"\x03\xf3internal error"),
-        (1000, "héllo", "utf-8", b"\x03\xe8" + "héllo".encode("utf-8")),
+        (1000, "héllo", "utf-8", b"\x03\xe8" + "héllo".encode()),
         (1000, "hello", "ascii", b"\x03\xe8hello"),
     ],
     ids=["code-only", "str-reason", "bytes-reason", "str-utf8", "ascii-encoding"],
