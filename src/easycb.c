@@ -73,7 +73,7 @@ util_write_callback(int flags, char *ptr, size_t size, size_t nmemb, void *strea
     Py_ssize_t total_size;
     int as_memoryview;
     int track_ws_write_callback;
-    int prev_ws_write_callback = 0;
+    Py_ssize_t prev_ws_write_cb_len = 0;
     PYCURL_DECLARE_THREAD_STATE;
 
     /* acquire thread */
@@ -109,12 +109,12 @@ util_write_callback(int flags, char *ptr, size_t size, size_t nmemb, void *strea
         goto verbose_error;
     track_ws_write_callback = (flags == 0);
     if (track_ws_write_callback) {
-        prev_ws_write_callback = self->ws_write_cb_running;
-        self->ws_write_cb_running = 1;
+        prev_ws_write_cb_len = self->ws_write_cb_len;
+        self->ws_write_cb_len = total_size;
     }
     result = PyObject_Call(cb, arglist, NULL);
     if (track_ws_write_callback) {
-        self->ws_write_cb_running = prev_ws_write_callback;
+        self->ws_write_cb_len = prev_ws_write_cb_len;
     }
     if (as_memoryview) {
         PyObject *mv = PyTuple_GET_ITEM(arglist, 0);

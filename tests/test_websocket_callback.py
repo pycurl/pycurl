@@ -1,5 +1,5 @@
-import time
 import threading
+import time
 
 import pytest
 
@@ -83,6 +83,7 @@ def test_write_callback_receives_frame(ws_app, path, expected_payload, expected_
     assert chunks[0] == expected_payload
     assert isinstance(metas[0], pycurl.WsFrame)
     assert metas[0].flags & expected_flag
+    assert metas[0].len == len(expected_payload)
     assert after is None  # ws_meta() is callback-context only
 
 

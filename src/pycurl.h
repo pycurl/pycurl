@@ -600,8 +600,8 @@ typedef struct CurlObject {
     PyObject *postfields_obj;
     /* reference to the object containing ca certs */
     PyObject *ca_certs_obj;
-    /* true while executing WRITEFUNCTION for this handle */
-    int ws_write_cb_running;
+    /* chunk size while executing WRITEFUNCTION for this handle, 0 otherwise */
+    Py_ssize_t ws_write_cb_len;
     /* misc */
     char error[CURL_ERROR_SIZE+1];
 } CurlObject;
