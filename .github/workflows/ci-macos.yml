@@ -27,7 +27,6 @@ jobs:
     env:
       PYCURL_CURL_CONFIG: /usr/bin/curl-config
       PYCURL_SSL_LIBRARY: sectransp
-      VCPKG_BINARY_SOURCES: "clear;nuget,GitHub,${{ github.event_name == 'pull_request' && 'read' || 'readwrite' }}"
     strategy:
       fail-fast: false
       matrix:
@@ -44,7 +43,7 @@ jobs:
             runner: "macos-15"
             cibw-build: "cp313-macosx_arm64"
     permissions:
-      packages: write
+      contents: read
 
     steps:
     - uses: actions/checkout@v6
@@ -60,23 +59,17 @@ jobs:
         "$HOME/vcpkg/bootstrap-vcpkg.sh"
         echo "VCPKG_ROOT=$HOME/vcpkg" >> "$GITHUB_ENV"
         echo "$HOME/vcpkg" >> "$GITHUB_PATH"
-    - name: 'Setup NuGet credentials'
+        mkdir -p "$HOME/vcpkg-cache"
+        echo "VCPKG_BINARY_SOURCES=clear;files,$HOME/vcpkg-cache,readwrite" >> "$GITHUB_ENV"
+    # The key never matches, so this restores the newest cache saved for this runner.
+    - name: Restore vcpkg cache
+      id: vcpkg-cache-restore
       if: matrix.curl-version == 'vcpkg'
-      run: |
-        if ! which mono >/dev/null 2>&1; then
-            brew install mono
-        fi
-        nuget="$(vcpkg fetch nuget | tail -n 1)"
-        mono "${nuget}" \
-          sources add \
-          -source "https://nuget.pkg.github.com/${GITHUB_REPOSITORY_OWNER}/index.json" \
-          -storepasswordincleartext \
-          -name "GitHub" \
-          -username "${GITHUB_REPOSITORY_OWNER}" \
-          -password "${{ secrets.GITHUB_TOKEN }}"
-        mono "${nuget}" \
-          setapikey "${{ secrets.GITHUB_TOKEN }}" \
-          -source "https://nuget.pkg.github.com/${GITHUB_REPOSITORY_OWNER}/index.json"
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/vcpkg-cache
+        key: vcpkg-${{ matrix.runner }}-${{ github.run_id }}
+        restore-keys: vcpkg-${{ matrix.runner }}-
     - name: Install dependencies
       if: matrix.curl-version == 'macos'
       run: |
@@ -106,3 +99,19 @@ jobs:
       run: |
         pip install cibuildwheel
         cibuildwheel --only ${{ matrix.cibw-build }}
+    # Only master saves, and only when vcpkg added packages, so pull requests
+    # never write a cache that master restores.
+    - name: Fingerprint vcpkg cache
+      id: vcpkg-cache-id
+      if: ${{ !cancelled() && matrix.curl-version == 'vcpkg' && github.event_name == 'push' }}
+      run: |
+        files="$(cd "$HOME/vcpkg-cache" && find . -type f | sort)"
+        if [ -n "$files" ]; then
+          echo "key=vcpkg-${{ matrix.runner }}-$(echo "$files" | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+        fi
+    - name: Save vcpkg cache
+      if: ${{ !cancelled() && steps.vcpkg-cache-id.outputs.key && steps.vcpkg-cache-id.outputs.key != steps.vcpkg-cache-restore.outputs.cache-matched-key }}
+      uses: actions/cache/save@v6
+      with:
+        path: ~/vcpkg-cache
+        key: ${{ steps.vcpkg-cache-id.outputs.key }}
