@@ -1,7 +1,10 @@
 from io import BytesIO
 
-import pycurl
 import pytest
+
+import pycurl
+
+from . import util
 
 
 def test_reset_preserves_default_useragent(app, curl):
@@ -18,6 +21,20 @@ def test_reset_preserves_default_useragent(app, curl):
     curl.setopt(pycurl.WRITEFUNCTION, sio.write)
     curl.perform()
     assert sio.getvalue().decode().startswith("PycURL")
+
+
+@util.min_libcurl(7, 56, 0)
+def test_reset_with_mimepost_restores_get(app, curl):
+    with pycurl.CurlMime(curl) as mime:
+        mime.add_field("field", "value")
+        curl.setopt(pycurl.MIMEPOST, mime)
+        curl.reset()
+
+        curl.setopt(pycurl.URL, f"{app}/success")
+        sio = BytesIO()
+        curl.setopt(pycurl.WRITEFUNCTION, sio.write)
+        curl.perform()
+        assert sio.getvalue() == b"success"
 
 
 def test_reset_after_close_raises():

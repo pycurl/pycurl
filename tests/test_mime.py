@@ -8,9 +8,9 @@ import pytest
 
 import pycurl
 
-pytestmark = pytest.mark.skipif(
-    not hasattr(pycurl, "CurlMime"), reason="libcurl without MIME support"
-)
+from . import util
+
+pytestmark = util.min_libcurl(7, 56, 0)
 
 
 def _perform_json(curl, url):
@@ -53,7 +53,7 @@ def _free_append_called(userdata):
 
 
 class _ChunkReader:
-    __slots__ = ("payload", "offset", "__weakref__")
+    __slots__ = ("__weakref__", "offset", "payload")
 
     def __init__(self, payload=b"value"):
         self.payload = payload
@@ -174,6 +174,41 @@ def test_mime_close_clears_mimepost_pin():
         assert mime_ref() is None
     finally:
         curl.close()
+
+
+@util.min_libcurl(7, 56, 1)
+def test_mime_close_keeps_postfields(app, curl):
+    with pycurl.CurlMime(curl) as mime:
+        mime.add_field("field", "value")
+        curl.setopt(pycurl.MIMEPOST, mime)
+        curl.setopt(pycurl.POSTFIELDS, "field=other")
+
+    assert _perform_json(curl, f"{app}/postfields") == {"field": "other"}
+
+
+def test_mime_close_unsets_mimepost_before_user_code_runs(app, curl):
+    sent = []
+    with pycurl.CurlMime(curl) as mime:
+        mime.add_field("field", "value")
+        weakref.finalize(
+            mime.add_multipart(),
+            lambda: sent.append(_perform_json(curl, f"{app}/postfields")),
+        )
+        curl.setopt(pycurl.MIMEPOST, mime)
+
+    assert sent == [{}]
+
+
+def test_mime_close_allows_reentrant_close_from_nested_userdata(curl):
+    class CloseMime:
+        def __del__(self):
+            mime.close()
+
+    with pycurl.CurlMime(curl) as mime:
+        for _ in range(2):
+            mime.add_multipart().addpart().data_cb(0, _read_empty, userdata=CloseMime())
+
+    assert mime.closed
 
 
 def test_mimepost_replacement_keeps_new_pin():

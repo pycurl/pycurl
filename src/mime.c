@@ -477,29 +477,19 @@ curlmimepart_free_callback(void *arg)
     PyGILState_Release(gil_state);
 }
 
-static int
-curlmime_detach_if_pinned(CurlMimeObject *self, int report_error)
+/* The easy handle needs no call here, curl_mime_free() unlinks the mime. */
+static void
+curlmime_detach_if_pinned(CurlMimeObject *self)
 {
-    int res;
-
-    if (self == NULL || self->curl == NULL ||
-        self->curl->mimepost_obj != (PyObject *)self)
-    {
-        return 0;
-    }
-
-    if (self->curl->handle != NULL) {
-        res = (int)curl_easy_setopt(self->curl->handle, CURLOPT_MIMEPOST, NULL);
-        if (res != CURLE_OK) {
-            if (report_error) {
-                curlmime_set_error(self->curl, res);
-            }
-            return -1;
+    if (self->curl != NULL && self->curl->mimepost_obj == (PyObject *)self) {
+#if LIBCURL_VERSION_NUM < MAKE_LIBCURL_VERSION(7, 56, 1)
+        /* It does so only since libcurl 7.56.1. */
+        if (self->curl->handle != NULL) {
+            (void)curl_easy_setopt(self->curl->handle, CURLOPT_MIMEPOST, NULL);
         }
+#endif
+        Py_CLEAR(self->curl->mimepost_obj);
     }
-
-    Py_CLEAR(self->curl->mimepost_obj);
-    return 0;
 }
 
 static struct curl_slist *
@@ -604,20 +594,24 @@ curlmime_clear_data_cb_owners(CurlMimeObject *self)
 static void
 curlmime_invalidate_submimes(CurlMimeObject *self)
 {
+    PyObject *submimes = self->submimes;
     Py_ssize_t i;
     Py_ssize_t len;
 
-    if (self->submimes == NULL) {
+    if (submimes == NULL) {
         return;
     }
 
-    len = PyList_GET_SIZE(self->submimes);
+    /* Taken out first, because user code that runs in the loop can close self. */
+    self->submimes = NULL;
+    len = PyList_GET_SIZE(submimes);
     for (i = 0; i < len; i++) {
-        PyObject *submime_obj = PyList_GET_ITEM(self->submimes, i);
+        PyObject *submime_obj = PyList_GET_ITEM(submimes, i);
         if (PyObject_TypeCheck(submime_obj, p_CurlMime_Type)) {
             curlmime_invalidate_wrappers((CurlMimeObject *)submime_obj);
         }
     }
+    Py_DECREF(submimes);
 }
 
 static int
@@ -672,6 +666,19 @@ curlmime_invalidate_wrappers(CurlMimeObject *self)
     Py_CLEAR(self->submimes);
     Py_CLEAR(self->data_cb_owners);
     Py_CLEAR(self->curl);
+}
+
+/* Close the wrappers of the whole tree, without dropping a reference. */
+static void
+curlmime_mark_closed(CurlMimeObject *self)
+{
+    Py_ssize_t i;
+
+    self->mime = NULL;
+    self->owns_mime = 0;
+    for (i = 0; self->submimes != NULL && i < PyList_GET_SIZE(self->submimes); i++) {
+        curlmime_mark_closed((CurlMimeObject *)PyList_GET_ITEM(self->submimes, i));
+    }
 }
 
 static PyObject *
@@ -743,18 +750,19 @@ util_curlmime_close(CurlMimeObject *self)
     curl_mime *mime = self->mime;
     int owns_mime = self->owns_mime;
 
-    if (curlmime_detach_if_pinned(self, 0) != 0) {
-        PyErr_Clear();
-        return 0;
-    }
+    curlmime_detach_if_pinned(self);
 
     /* Invalidate before freeing: a user free callback that re-enters close()
        then finds self->mime already NULL and cannot free the handle twice. */
-    curlmime_invalidate_wrappers(self);
+    curlmime_mark_closed(self);
 
     if (owns_mime && mime != NULL) {
         curl_mime_free(mime);
     }
+
+    /* Last, because dropping references can run user code, which must not find
+       the mime still linked to the easy handle. */
+    curlmime_invalidate_wrappers(self);
     return PyErr_Occurred() ? -1 : 0;
 }
 
@@ -846,9 +854,6 @@ static PyObject *
 do_curlmime_close(CurlMimeObject *self, PyObject *Py_UNUSED(ignored))
 {
     if (self->curl != NULL && check_curl_state(self->curl, PYCURL_REQUIRE_NOT_RUNNING, "close") != 0) {
-        return NULL;
-    }
-    if (curlmime_detach_if_pinned(self, 1) != 0) {
         return NULL;
     }
 
