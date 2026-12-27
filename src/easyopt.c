@@ -52,6 +52,14 @@ util_curl_unsetopt(CurlObject *self, int option)
             goto error; \
         Py_CLEAR(object_field); \
         break
+#ifdef HAVE_CURL_SETOPT_SLIST_COPY
+#define CLEAR_SLIST(slist_option, slist_field) \
+    case slist_option: \
+        SETOPT((struct curl_slist *) NULL); \
+        break
+#else
+#define CLEAR_SLIST CLEAR_OBJECT
+#endif
 #define CLEAR_CALLBACK(callback_option, data_option, callback_field) \
     case callback_option: \
         if ((res = curl_easy_setopt(self->handle, callback_option, NULL)) != CURLE_OK) \
@@ -154,23 +162,23 @@ PYCURL_IGNORE_DEPRECATED_END
         break;
 #endif
 
-    CLEAR_OBJECT(CURLOPT_HTTPHEADER, self->httpheader);
+    CLEAR_SLIST(CURLOPT_HTTPHEADER, self->httpheader);
 #if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 37, 0)
-    CLEAR_OBJECT(CURLOPT_PROXYHEADER, self->proxyheader);
+    CLEAR_SLIST(CURLOPT_PROXYHEADER, self->proxyheader);
 #endif
-    CLEAR_OBJECT(CURLOPT_HTTP200ALIASES, self->http200aliases);
-    CLEAR_OBJECT(CURLOPT_QUOTE, self->quote);
-    CLEAR_OBJECT(CURLOPT_POSTQUOTE, self->postquote);
-    CLEAR_OBJECT(CURLOPT_PREQUOTE, self->prequote);
-    CLEAR_OBJECT(CURLOPT_TELNETOPTIONS, self->telnetoptions);
+    CLEAR_SLIST(CURLOPT_HTTP200ALIASES, self->http200aliases);
+    CLEAR_SLIST(CURLOPT_QUOTE, self->quote);
+    CLEAR_SLIST(CURLOPT_POSTQUOTE, self->postquote);
+    CLEAR_SLIST(CURLOPT_PREQUOTE, self->prequote);
+    CLEAR_SLIST(CURLOPT_TELNETOPTIONS, self->telnetoptions);
 #ifdef HAVE_CURLOPT_RESOLVE
-    CLEAR_OBJECT(CURLOPT_RESOLVE, self->resolve);
+    CLEAR_SLIST(CURLOPT_RESOLVE, self->resolve);
 #endif
 #ifdef HAVE_CURL_7_20_0_OPTS
-    CLEAR_OBJECT(CURLOPT_MAIL_RCPT, self->mail_rcpt);
+    CLEAR_SLIST(CURLOPT_MAIL_RCPT, self->mail_rcpt);
 #endif
 #ifdef HAVE_CURLOPT_CONNECT_TO
-    CLEAR_OBJECT(CURLOPT_CONNECT_TO, self->connect_to);
+    CLEAR_SLIST(CURLOPT_CONNECT_TO, self->connect_to);
 #endif
     /* FIXME: what about data->set.httpreq ?? */
 PYCURL_IGNORE_DEPRECATED_BEGIN
@@ -269,6 +277,7 @@ error:
 
 #undef SETOPT
 #undef SETOPT2
+#undef CLEAR_SLIST
 #undef CLEAR_CALLBACK
 }
 
@@ -922,49 +931,40 @@ error:
 static PyObject *
 do_curl_setopt_list(CurlObject *self, int option, int which, PyObject *obj)
 {
-    CurlSlistObject **old_slist_obj = NULL;
     struct curl_slist *slist = NULL;
     Py_ssize_t len;
     int res;
 
-    switch (option) {
-    case CURLOPT_HTTP200ALIASES:
-        old_slist_obj = &self->http200aliases;
-        break;
-    case CURLOPT_HTTPHEADER:
-        old_slist_obj = &self->httpheader;
-        break;
-#if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 37, 0)
-    case CURLOPT_PROXYHEADER:
-        old_slist_obj = &self->proxyheader;
-        break;
+#ifdef HAVE_CURL_SETOPT_SLIST_COPY
+#define SLIST_OPTION(slist_option, slist_field) \
+    case slist_option: \
+        break
+#else
+    CurlSlistObject **old_slist_obj = NULL;
+#define SLIST_OPTION(slist_option, slist_field) \
+    case slist_option: \
+        old_slist_obj = &slist_field; \
+        break
 #endif
-    case CURLOPT_POSTQUOTE:
-        old_slist_obj = &self->postquote;
-        break;
-    case CURLOPT_PREQUOTE:
-        old_slist_obj = &self->prequote;
-        break;
-    case CURLOPT_QUOTE:
-        old_slist_obj = &self->quote;
-        break;
-    case CURLOPT_TELNETOPTIONS:
-        old_slist_obj = &self->telnetoptions;
-        break;
+
+    switch (option) {
+    SLIST_OPTION(CURLOPT_HTTP200ALIASES, self->http200aliases);
+    SLIST_OPTION(CURLOPT_HTTPHEADER, self->httpheader);
+#if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 37, 0)
+    SLIST_OPTION(CURLOPT_PROXYHEADER, self->proxyheader);
+#endif
+    SLIST_OPTION(CURLOPT_POSTQUOTE, self->postquote);
+    SLIST_OPTION(CURLOPT_PREQUOTE, self->prequote);
+    SLIST_OPTION(CURLOPT_QUOTE, self->quote);
+    SLIST_OPTION(CURLOPT_TELNETOPTIONS, self->telnetoptions);
 #ifdef HAVE_CURLOPT_RESOLVE
-    case CURLOPT_RESOLVE:
-        old_slist_obj = &self->resolve;
-        break;
+    SLIST_OPTION(CURLOPT_RESOLVE, self->resolve);
 #endif
 #ifdef HAVE_CURL_7_20_0_OPTS
-    case CURLOPT_MAIL_RCPT:
-        old_slist_obj = &self->mail_rcpt;
-        break;
+    SLIST_OPTION(CURLOPT_MAIL_RCPT, self->mail_rcpt);
 #endif
 #ifdef HAVE_CURLOPT_CONNECT_TO
-    case CURLOPT_CONNECT_TO:
-        old_slist_obj = &self->connect_to;
-        break;
+    SLIST_OPTION(CURLOPT_CONNECT_TO, self->connect_to);
 #endif
     default:
         /* None of the list options were recognized, raise exception */
@@ -975,9 +975,6 @@ do_curl_setopt_list(CurlObject *self, int option, int which, PyObject *obj)
     len = PyListOrTuple_Size(obj, which);
     if (len == 0)
         Py_RETURN_NONE;
-
-    /* Just to be sure we do not bug off here */
-    assert(old_slist_obj != NULL && slist == NULL);
 
     /* Handle regular list operations on the other options */
     slist = pycurl_list_or_tuple_to_slist(which, obj, len);
@@ -990,6 +987,9 @@ do_curl_setopt_list(CurlObject *self, int option, int which, PyObject *obj)
         curl_slist_free_all(slist);
         CURLERROR_RETVAL();
     }
+#ifdef HAVE_CURL_SETOPT_SLIST_COPY
+    curl_slist_free_all(slist);
+#else
     /* Finally, decref previous slist object and replace it with a
      * new one. */
     if (util_curlslist_update(old_slist_obj, slist) != 0) {
@@ -997,8 +997,10 @@ do_curl_setopt_list(CurlObject *self, int option, int which, PyObject *obj)
         curl_slist_free_all(slist);
         return NULL;
     }
+#endif
 
     Py_RETURN_NONE;
+#undef SLIST_OPTION
 }
 
 

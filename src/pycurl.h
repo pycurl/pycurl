@@ -222,6 +222,11 @@ pycurl_inet_ntop (int family, void *addr, char *string, size_t string_size);
 #define HAVE_CURL_MULTI_NOTIFY
 #endif
 
+/* From 8.24.0 libcurl curl_easy_setopt() copies the lists it is given. */
+#if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(8, 24, 0)
+#define HAVE_CURL_SETOPT_SLIST_COPY
+#endif
+
 #undef UNUSED
 #define UNUSED(var)     ((void)&var)
 
@@ -497,10 +502,12 @@ create_and_set_error_object(struct CurlObject *self, int code);
     (PYCURL_MEMGROUP_ATTRDICT | PYCURL_MEMGROUP_EASY | \
     PYCURL_MEMGROUP_MULTI | PYCURL_MEMGROUP_SHARE)
 
+#ifndef HAVE_CURL_SETOPT_SLIST_COPY
 typedef struct CurlSlistObject {
     PyObject_HEAD
     struct curl_slist *slist;
 } CurlSlistObject;
+#endif
 
 typedef struct CurlHttppostObject {
     PyObject_HEAD
@@ -533,6 +540,7 @@ typedef struct CurlObject {
     /* strong ref to the CurlUrl set via CURLOPT_CURLU (or NULL) */
     PyObject *curl_url;
 #endif
+#ifndef HAVE_CURL_SETOPT_SLIST_COPY
     struct CurlSlistObject *httpheader;
 #if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 37, 0)
     struct CurlSlistObject *proxyheader;
@@ -550,6 +558,7 @@ typedef struct CurlObject {
 #endif
 #ifdef HAVE_CURLOPT_CONNECT_TO
     struct CurlSlistObject *connect_to;
+#endif
 #endif
     /* callbacks */
     PyObject *w_cb;
@@ -818,8 +827,10 @@ util_curl_xdecref(CurlObject *self, int flags, CURL *handle);
 PYCURL_INTERNAL PyObject *
 do_curl_setopt_filelike(CurlObject *self, int option, PyObject *obj);
 
+#ifndef HAVE_CURL_SETOPT_SLIST_COPY
 PYCURL_INTERNAL int
 util_curlslist_update(CurlSlistObject **old, struct curl_slist *slist);
+#endif
 PYCURL_INTERNAL int
 util_curlhttppost_update(CurlObject *obj, struct curl_httppost *httppost, PyObject *reflist);
 
@@ -936,7 +947,9 @@ PYCURL_INTERNAL PyObject *share_get_closesocket_owners(struct CurlShareObject *s
 
 /* Type objects */
 extern PyTypeObject Curl_Type;
+#ifndef HAVE_CURL_SETOPT_SLIST_COPY
 extern PyTypeObject CurlSlist_Type;
+#endif
 extern PyTypeObject CurlHttppost_Type;
 extern PyTypeObject CurlMulti_Type;
 extern PyTypeObject CurlShare_Type;
@@ -950,7 +963,9 @@ extern PyTypeObject CurlUrl_Type;
 
 extern PyObject *ErrorObject;
 extern PyTypeObject *p_Curl_Type;
+#ifndef HAVE_CURL_SETOPT_SLIST_COPY
 extern PyTypeObject *p_CurlSlist_Type;
+#endif
 extern PyTypeObject *p_CurlHttppost_Type;
 extern PyTypeObject *p_CurlMulti_Type;
 extern PyTypeObject *p_CurlShare_Type;

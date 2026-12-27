@@ -2,6 +2,7 @@
 #include "docstrings.h"
 
 
+#ifndef HAVE_CURL_SETOPT_SLIST_COPY
 /*************************************************************************
 // CurlSlistObject
 **************************************************************************/
@@ -79,6 +80,7 @@ PYCURL_INTERNAL PyTypeObject CurlSlist_Type = {
     0,                          /* tp_finalize */
     0,                          /* tp_vectorcall */
 };
+#endif
 
 
 /*************************************************************************
@@ -498,6 +500,7 @@ do_curl_duphandle(CurlObject *self, PyObject *Py_UNUSED(ignored))
         curl_easy_setopt(dup->handle, CURLOPT_SSL_CTX_DATA, dup);
     }
 
+#ifndef HAVE_CURL_SETOPT_SLIST_COPY
     /* Assign and incref every curl_slist allocated by setopt */
     dup->httpheader = (CurlSlistObject *)Py_XNewRef((PyObject *)self->httpheader);
 #if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 37, 0)
@@ -516,6 +519,7 @@ do_curl_duphandle(CurlObject *self, PyObject *Py_UNUSED(ignored))
 #endif
 #ifdef HAVE_CURLOPT_CONNECT_TO
     dup->connect_to = (CurlSlistObject *)Py_XNewRef((PyObject *)self->connect_to);
+#endif
 #endif
 
     /* Assign and incref httppost */
@@ -689,6 +693,7 @@ util_curl_xdecref(CurlObject *self, int flags, CURL *handle)
         Py_CLEAR(self->ca_certs_obj);
     }
 
+#ifndef HAVE_CURL_SETOPT_SLIST_COPY
     if (flags & PYCURL_MEMGROUP_SLIST) {
         /* Decrement refcounts for slist objects. */
         Py_CLEAR(self->httpheader);
@@ -701,6 +706,11 @@ util_curl_xdecref(CurlObject *self, int flags, CURL *handle)
         Py_CLEAR(self->prequote);
         Py_CLEAR(self->telnetoptions);
 #ifdef HAVE_CURLOPT_RESOLVE
+        /* curl_easy_reset() leaves a pointer to this list behind.
+           Fixed in 8.24.0: https://github.com/curl/curl/pull/23389 */
+        if (self->resolve != NULL && handle != NULL) {
+            (void)curl_easy_setopt(handle, CURLOPT_RESOLVE, NULL);
+        }
         Py_CLEAR(self->resolve);
 #endif
 #ifdef HAVE_CURL_7_20_0_OPTS
@@ -710,6 +720,7 @@ util_curl_xdecref(CurlObject *self, int flags, CURL *handle)
         Py_CLEAR(self->connect_to);
 #endif
     }
+#endif
 }
 
 
@@ -977,6 +988,7 @@ do_curl_traverse(CurlObject *self, visitproc visit, void *arg)
 
     VISIT(self->ca_certs_obj);
 
+#ifndef HAVE_CURL_SETOPT_SLIST_COPY
     VISIT((PyObject *) self->httpheader);
 #if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 37, 0)
     VISIT((PyObject *) self->proxyheader);
@@ -994,6 +1006,7 @@ do_curl_traverse(CurlObject *self, visitproc visit, void *arg)
 #endif
 #ifdef HAVE_CURLOPT_CONNECT_TO
     VISIT((PyObject *) self->connect_to);
+#endif
 #endif
 
     VISIT((PyObject *) self->httppost);
