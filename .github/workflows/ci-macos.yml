@@ -68,8 +68,8 @@ jobs:
       uses: actions/cache/restore@v6
       with:
         path: ~/vcpkg-cache
-        key: vcpkg-${{ matrix.runner }}-${{ github.run_id }}
-        restore-keys: vcpkg-${{ matrix.runner }}-
+        key: vcpkg-${{ matrix.runner }}-${{ runner.arch }}-${{ github.run_id }}
+        restore-keys: vcpkg-${{ matrix.runner }}-${{ runner.arch }}-
     - name: Install dependencies
       if: matrix.curl-version == 'macos'
       run: |
@@ -107,7 +107,7 @@ jobs:
       run: |
         files="$(cd "$HOME/vcpkg-cache" && find . -type f | sort)"
         if [ -n "$files" ]; then
-          echo "key=vcpkg-${{ matrix.runner }}-$(echo "$files" | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+          echo "key=vcpkg-${{ matrix.runner }}-${{ runner.arch }}-$(echo "$files" | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
         fi
     - name: Save vcpkg cache
       if: ${{ !cancelled() && steps.vcpkg-cache-id.outputs.key && steps.vcpkg-cache-id.outputs.key != steps.vcpkg-cache-restore.outputs.cache-matched-key }}
