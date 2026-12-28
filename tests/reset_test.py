@@ -37,6 +37,19 @@ def test_reset_with_mimepost_restores_get(app, curl):
         assert sio.getvalue() == b"success"
 
 
+@util.min_libcurl(7, 21, 3)
+def test_reset_drops_unused_resolve(app, curl):
+    curl.setopt(pycurl.RESOLVE, [f"{app.removeprefix('http://')}:127.0.0.2"])
+    with curl.duphandle():
+        curl.reset()
+
+        curl.setopt(pycurl.URL, f"{app}/success")
+        sio = BytesIO()
+        curl.setopt(pycurl.WRITEFUNCTION, sio.write)
+        curl.perform()
+        assert sio.getvalue() == b"success"
+
+
 def test_reset_after_close_raises():
     c = pycurl.Curl()
     c.close()
