@@ -606,7 +606,9 @@ def test_mimepart_data_cb_replaced_by_data_cb_releases_old_owner():
         assert new_called == ["new"]
 
 
-@pytest.mark.parametrize("replacement_kind", ["data", "filedata", "subparts"])
+@pytest.mark.parametrize(
+    "replacement_kind", ["data", "filedata", "missing_file", "subparts"]
+)
 def test_mimepart_data_cb_replaced_releases_old_owner(
     replacement_kind, fixture_data_path
 ):
@@ -622,6 +624,9 @@ def test_mimepart_data_cb_replaced_releases_old_owner(
             part.data(b"value")
         elif replacement_kind == "filedata":
             part.filedata(str(fixture_data_path))
+        elif replacement_kind == "missing_file":
+            with pytest.raises(pycurl.error):
+                part.filedata(f"{fixture_data_path}.missing")
         else:
             child = pycurl.CurlMime(curl)
             part.subparts(child)
@@ -667,7 +672,7 @@ def test_mime_subparts_transfers_ownership():
 
 
 @pytest.mark.parametrize(
-    "replacement_kind", ["data", "filedata", "data_cb", "subparts"]
+    "replacement_kind", ["data", "filedata", "missing_file", "data_cb", "subparts"]
 )
 def test_mimepart_replaced_content_closes_its_subparts(
     replacement_kind, fixture_data_path
@@ -682,6 +687,9 @@ def test_mimepart_replaced_content_closes_its_subparts(
             part.data(b"value")
         elif replacement_kind == "filedata":
             part.filedata(str(fixture_data_path))
+        elif replacement_kind == "missing_file":
+            with pytest.raises(pycurl.error):
+                part.filedata(f"{fixture_data_path}.missing")
         elif replacement_kind == "data_cb":
             part.data_cb(0, _read_empty)
         else:
@@ -690,6 +698,18 @@ def test_mimepart_replaced_content_closes_its_subparts(
         assert child.closed
         with pytest.raises(pycurl.error, match="no mime handle"):
             child.addpart()
+
+
+@util.min_libcurl(7, 56, 1)
+def test_mimepart_failed_subparts_closes_freed_subparts(curl):
+    parent = pycurl.CurlMime(curl)
+    child = pycurl.CurlMime(curl)
+    part = parent.add_multipart().addpart()
+    part.subparts(child)
+
+    with pytest.raises(pycurl.error):
+        part.subparts(parent)
+    assert child.closed == util.pycurl_version_less_than(8, 24, 0)
 
 
 def test_mimepart_attached_subparts_stay_usable():

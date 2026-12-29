@@ -1578,6 +1578,24 @@ do_curlmimepart_name(CurlMimePartObject *self, PyObject *arg)
 }
 
 static PyObject *
+curlmimepart_content_replaced(CurlMimePartObject *self, int res)
+{
+    /* libcurl frees the old content before it can fail. */
+    if (curlmimepart_drop_submime(self) != 0) {
+        return NULL;
+    }
+    if (curlmimepart_drop_data_cb_owner(self) != 0) {
+        return NULL;
+    }
+    if (res != CURLE_OK) {
+        curlmime_set_error(self->mime != NULL ? self->mime->curl : NULL, res);
+        return NULL;
+    }
+
+    Py_RETURN_NONE;
+}
+
+static PyObject *
 do_curlmimepart_data(CurlMimePartObject *self, PyObject *arg)
 {
     Py_buffer view;
@@ -1602,18 +1620,7 @@ do_curlmimepart_data(CurlMimePartObject *self, PyObject *arg)
         PyBuffer_Release(&view);
     }
     Py_XDECREF(encoded_obj);
-    if (res != CURLE_OK) {
-        curlmime_set_error(self->mime != NULL ? self->mime->curl : NULL, res);
-        return NULL;
-    }
-    if (curlmimepart_drop_submime(self) != 0) {
-        return NULL;
-    }
-    if (curlmimepart_drop_data_cb_owner(self) != 0) {
-        return NULL;
-    }
-
-    Py_RETURN_NONE;
+    return curlmimepart_content_replaced(self, res);
 }
 
 static int
@@ -1757,18 +1764,7 @@ do_curlmimepart_filedata(CurlMimePartObject *self, PyObject *arg)
 
     res = (int)curl_mime_filedata(self->part, path);
     Py_XDECREF(encoded_obj);
-    if (res != CURLE_OK) {
-        curlmime_set_error(self->mime != NULL ? self->mime->curl : NULL, res);
-        return NULL;
-    }
-    if (curlmimepart_drop_submime(self) != 0) {
-        return NULL;
-    }
-    if (curlmimepart_drop_data_cb_owner(self) != 0) {
-        return NULL;
-    }
-
-    Py_RETURN_NONE;
+    return curlmimepart_content_replaced(self, res);
 }
 
 static PyObject *
@@ -1880,7 +1876,6 @@ static PyObject *
 do_curlmimepart_subparts(CurlMimePartObject *self, PyObject *arg)
 {
     CurlMimeObject *submime;
-    Py_ssize_t item_index;
     int res;
 
     if (!PyObject_TypeCheck(arg, p_CurlMime_Type)) {
@@ -1923,11 +1918,16 @@ do_curlmimepart_subparts(CurlMimePartObject *self, PyObject *arg)
 
     res = (int)curl_mime_subparts(self->part, submime->mime);
     if (res != CURLE_OK) {
-        item_index = PyList_GET_SIZE(self->mime->submimes) - 1;
-        if (item_index >= 0) {
-            (void)PySequence_DelItem(self->mime->submimes, item_index);
+        if (curlmime_list_remove_ptr(self->mime->submimes, (PyObject *)submime) != 0) {
             PyErr_Clear();
         }
+#if LIBCURL_VERSION_NUM < MAKE_LIBCURL_VERSION(8, 24, 0)
+        /* libcurl has already freed the old content.
+           Fixed in 8.24.0: https://github.com/curl/curl/pull/24047 */
+        if (self->submime != NULL) {
+            curlmime_mark_closed((CurlMimeObject *)self->submime);
+        }
+#endif
         curlmime_set_error(self->mime != NULL ? self->mime->curl : NULL, res);
         return NULL;
     }
