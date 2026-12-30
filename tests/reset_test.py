@@ -23,7 +23,7 @@ def test_reset_preserves_default_useragent(app, curl):
     assert sio.getvalue().decode().startswith("PycURL")
 
 
-@util.min_libcurl(7, 56, 0)
+@util.min_libcurl(7, 58, 0)
 def test_reset_with_mimepost_restores_get(app, curl):
     with pycurl.CurlMime(curl) as mime:
         mime.add_field("field", "value")

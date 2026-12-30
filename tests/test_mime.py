@@ -10,7 +10,7 @@ import pycurl
 
 from . import util
 
-pytestmark = util.min_libcurl(7, 56, 0)
+pytestmark = util.min_libcurl(7, 58, 0)
 
 
 def _perform_json(curl, url):
@@ -176,7 +176,6 @@ def test_mime_close_clears_mimepost_pin():
         curl.close()
 
 
-@util.min_libcurl(7, 56, 1)
 def test_mime_close_keeps_postfields(app, curl):
     with pycurl.CurlMime(curl) as mime:
         mime.add_field("field", "value")
@@ -700,7 +699,6 @@ def test_mimepart_replaced_content_closes_its_subparts(
             child.addpart()
 
 
-@util.min_libcurl(7, 56, 1)
 def test_mimepart_failed_subparts_closes_freed_subparts(curl):
     parent = pycurl.CurlMime(curl)
     child = pycurl.CurlMime(curl)
