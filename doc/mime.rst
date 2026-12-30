@@ -4,6 +4,8 @@ CurlMime Objects
 ================
 
 PycURL exposes libcurl's MIME tree API via ``CurlMime`` and ``CurlMimePart`` classes.
+It requires libcurl 7.58.0 or later. The API was added in 7.56.0, but was
+incomplete in its first releases.
 
 ``CurlMime`` offers both low-level wrappers and higher-level builder helpers:
 

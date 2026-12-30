@@ -1027,15 +1027,6 @@ do_curl_reset(CurlObject *self, PyObject *Py_UNUSED(ignored))
         return NULL;
     }
 
-#if defined(HAVE_CURL_MIME) && LIBCURL_VERSION_NUM < MAKE_LIBCURL_VERSION(7, 58, 0)
-    /* curl_easy_reset() unlinks the mime only since libcurl 7.58.0. Until then
-       the mime of a duplicate is linked to the original, which still needs it. */
-    if (self->mimepost_obj != NULL &&
-        ((CurlMimeObject *)self->mimepost_obj)->curl == self)
-    {
-        (void)curl_easy_setopt(self->handle, CURLOPT_MIMEPOST, NULL);
-    }
-#endif
     curl_easy_reset(self->handle);
 
     /* Decref easy interface related objects. The mime goes first, without the

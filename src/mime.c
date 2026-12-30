@@ -482,12 +482,6 @@ static void
 curlmime_detach_if_pinned(CurlMimeObject *self)
 {
     if (self->curl != NULL && self->curl->mimepost_obj == (PyObject *)self) {
-#if LIBCURL_VERSION_NUM < MAKE_LIBCURL_VERSION(7, 56, 1)
-        /* It does so only since libcurl 7.56.1. */
-        if (self->curl->handle != NULL) {
-            (void)curl_easy_setopt(self->curl->handle, CURLOPT_MIMEPOST, NULL);
-        }
-#endif
         Py_CLEAR(self->curl->mimepost_obj);
     }
 }

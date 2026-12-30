@@ -195,7 +195,8 @@ pycurl_inet_ntop (int family, void *addr, char *string, size_t string_size);
 #define HAVE_CURL_GLOBAL_SSLSET
 #endif
 
-#if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 56, 0)
+/* The mime API was added in 7.56.0 but was incomplete until 7.58.0 */
+#if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(7, 58, 0)
 #define HAVE_CURL_MIME
 #endif
 
