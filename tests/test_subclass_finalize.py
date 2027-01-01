@@ -602,6 +602,32 @@ def test_mime_teardown_invalidates_children(curl, make_mime):
 
 
 @requires_mime
+def test_clearing_mime_referents_still_closes_children(curl):
+    mime = mime_del_override(curl)
+    child = mime.add_multipart()
+    for referent in gc.get_referents(mime):
+        if isinstance(referent, list):
+            referent.clear()
+
+    del mime
+    gc.collect()
+    assert child.closed
+
+
+@requires_mime
+def test_mime_cycle_through_a_child_is_collectable(curl):
+    mime = pycurl.CurlMime(curl)
+    child = mime_plain_subclass(curl)
+    child.cycle = mime
+    mime.addpart().subparts(child)
+    mime_ref = weakref.ref(mime)
+
+    del mime, child
+    gc.collect()
+    assert mime_ref() is None
+
+
+@requires_mime
 def test_mime_explicit_del_is_idempotent(curl, unraisable):
     mime = pycurl.CurlMime(curl)
 
