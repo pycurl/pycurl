@@ -20,25 +20,39 @@ typedef struct CurlMimeDataCbOwner {
 static PyTypeObject CurlMimeDataCbOwner_Type;
 
 static int
+curlmime_check_not_running(CurlMimeObject *self, const char *name)
+{
+    CurlMimeObject *root = self;
+
+    while (root->parent != NULL) {
+        root = root->parent;
+    }
+    if (root->mimepost_curl != NULL) {
+        return check_curl_state(root->mimepost_curl, PYCURL_REQUIRE_NOT_RUNNING, name);
+    }
+    return 0;
+}
+
+static int
 curlmime_check_state(CurlMimeObject *self, const char *name)
 {
-    if (self->mime == NULL) {
+    /* The lists are gone once the GC has cleared the mime. */
+    if (self->mime == NULL || self->submimes == NULL) {
         PyErr_Format(ErrorObject, "cannot invoke %s() - no mime handle", name);
         return -1;
     }
-    if (self->curl == NULL) {
-        PyErr_Format(ErrorObject, "cannot invoke %s() - no curl handle", name);
+#ifdef PYCURL_MIME_NEEDS_CURL
+    if (check_curl_state(self->curl, PYCURL_REQUIRE_HANDLE | PYCURL_REQUIRE_NOT_RUNNING, name) != 0) {
         return -1;
     }
-    return check_curl_state(self->curl, PYCURL_REQUIRE_HANDLE | PYCURL_REQUIRE_NOT_RUNNING, name);
+#endif
+    return curlmime_check_not_running(self, name);
 }
 
 static int
 curlmimepart_check_state(CurlMimePartObject *self, const char *name)
 {
-    CurlMimeObject *mime = self->mime;
-
-    if (mime == NULL || mime->mime == NULL) {
+    if (self->mime == NULL) {
         PyErr_Format(ErrorObject, "cannot invoke %s() - no mime handle", name);
         return -1;
     }
@@ -46,27 +60,17 @@ curlmimepart_check_state(CurlMimePartObject *self, const char *name)
         PyErr_Format(ErrorObject, "cannot invoke %s() - no mime part", name);
         return -1;
     }
-    if (mime->curl == NULL) {
-        PyErr_Format(ErrorObject, "cannot invoke %s() - no curl handle", name);
-        return -1;
-    }
-    return check_curl_state(mime->curl, PYCURL_REQUIRE_HANDLE | PYCURL_REQUIRE_NOT_RUNNING, name);
+    return curlmime_check_state(self->mime, name);
 }
 
 static void
-curlmime_set_error(CurlObject *curl, int code)
+curlmime_set_error(int code)
 {
-    if (curl != NULL) {
-        create_and_set_error_object(curl, code);
-        return;
-    }
+    PyObject *v = Py_BuildValue("(is)", code, curl_easy_strerror((CURLcode)code));
 
-    {
-        PyObject *v = Py_BuildValue("(is)", code, curl_easy_strerror((CURLcode)code));
-        if (v != NULL) {
-            PyErr_SetObject(ErrorObject, v);
-            Py_DECREF(v);
-        }
+    if (v != NULL) {
+        PyErr_SetObject(ErrorObject, v);
+        Py_DECREF(v);
     }
 }
 
@@ -481,8 +485,8 @@ curlmimepart_free_callback(void *arg)
 static void
 curlmime_detach_if_pinned(CurlMimeObject *self)
 {
-    if (self->curl != NULL && self->curl->mimepost_obj == (PyObject *)self) {
-        Py_CLEAR(self->curl->mimepost_obj);
+    if (self->mimepost_curl != NULL) {
+        util_curlmimepost_update(self->mimepost_curl, NULL);
     }
 }
 
@@ -642,16 +646,15 @@ curlmime_invalidate_wrappers(CurlMimeObject *self)
         return;
     }
 
-    if (self->mime == NULL && self->curl == NULL &&
-        self->parts == NULL && self->submimes == NULL &&
-        self->data_cb_owners == NULL)
+    if (self->mime == NULL && self->parts == NULL &&
+        self->submimes == NULL && self->data_cb_owners == NULL)
     {
         return;
     }
 
     /* Mark this wrapper as invalid first to avoid recursive cycles. */
     self->mime = NULL;
-    self->owns_mime = 0;
+    self->parent = NULL;
 
     (void)curlmime_invalidate_parts(self);
     curlmime_invalidate_submimes(self);
@@ -659,7 +662,9 @@ curlmime_invalidate_wrappers(CurlMimeObject *self)
     Py_CLEAR(self->parts);
     Py_CLEAR(self->submimes);
     Py_CLEAR(self->data_cb_owners);
+#ifdef PYCURL_MIME_NEEDS_CURL
     Py_CLEAR(self->curl);
+#endif
 }
 
 /* Close the wrappers of the whole tree, without dropping a reference. */
@@ -669,7 +674,7 @@ curlmime_mark_closed(CurlMimeObject *self)
     Py_ssize_t i;
 
     self->mime = NULL;
-    self->owns_mime = 0;
+    self->parent = NULL;
     for (i = 0; self->submimes != NULL && i < PyList_GET_SIZE(self->submimes); i++) {
         curlmime_mark_closed((CurlMimeObject *)PyList_GET_ITEM(self->submimes, i));
     }
@@ -679,23 +684,38 @@ static PyObject *
 do_curlmime_new(PyTypeObject *subtype, PyObject *args, PyObject *kwds)
 {
     CurlMimeObject *self;
-    CurlObject *curl;
+    PyObject *curl_obj = Py_None;
+    CurlObject *curl = NULL;
     static char *kwlist[] = {"curl", NULL};
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "O!", kwlist, p_Curl_Type, &curl)) {
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "|O", kwlist, &curl_obj)) {
         return NULL;
     }
-    if (check_curl_state(curl, PYCURL_REQUIRE_HANDLE | PYCURL_REQUIRE_NOT_RUNNING, "CurlMime") != 0) {
+    if (curl_obj != Py_None) {
+        if (!PyObject_TypeCheck(curl_obj, p_Curl_Type)) {
+            PyErr_SetString(PyExc_TypeError, "curl must be a Curl object or None");
+            return NULL;
+        }
+        curl = (CurlObject *)curl_obj;
+        if (check_curl_state(curl, PYCURL_REQUIRE_HANDLE | PYCURL_REQUIRE_NOT_RUNNING, "CurlMime") != 0) {
+            return NULL;
+        }
+    }
+#ifdef PYCURL_MIME_NEEDS_CURL
+    if (curl == NULL) {
+        PyErr_SetString(PyExc_TypeError, "CurlMime() requires a Curl object with libcurl older than 7.87.0");
         return NULL;
     }
+#endif
 
     self = (CurlMimeObject *)subtype->tp_alloc(subtype, 0);
     if (self == NULL) {
         return NULL;
     }
 
-    self->owns_mime = 1;
+#ifdef PYCURL_MIME_NEEDS_CURL
     self->curl = (CurlObject *)Py_NewRef((PyObject *)curl);
+#endif
     self->parts = PyList_New((Py_ssize_t)0);
     if (self->parts == NULL) {
         Py_DECREF(self);
@@ -706,13 +726,18 @@ do_curlmime_new(PyTypeObject *subtype, PyObject *args, PyObject *kwds)
         Py_DECREF(self);
         return NULL;
     }
+    /* An attached mime belongs to its part, so it is freed with the parent:
+       https://curl.se/libcurl/c/curl_mime_subparts.html
+       Untracked, because if the GC emptied this list first, the children would
+       stay open and point to freed memory. */
+    PyObject_GC_UnTrack(self->submimes);
     self->data_cb_owners = PyList_New((Py_ssize_t)0);
     if (self->data_cb_owners == NULL) {
         Py_DECREF(self);
         return NULL;
     }
 
-    self->mime = curl_mime_init(curl->handle);
+    self->mime = curl_mime_init(curl != NULL ? curl->handle : NULL);
     if (self->mime == NULL) {
         Py_DECREF(self);
         PyErr_NoMemory();
@@ -729,9 +754,13 @@ do_curlmime_traverse(CurlMimeObject *self, visitproc visit, void *arg)
 #undef VISIT
 #define VISIT(v)    if ((v) != NULL && ((err = visit(v, arg)) != 0)) return err
 
+#ifdef PYCURL_MIME_NEEDS_CURL
     VISIT((PyObject *)self->curl);
+#endif
     VISIT(self->parts);
-    VISIT(self->submimes);
+    if (self->submimes != NULL && (err = PyList_Type.tp_traverse(self->submimes, visit, arg)) != 0) {
+        return err;
+    }
     VISIT(self->data_cb_owners);
 
     return 0;
@@ -742,7 +771,7 @@ static int
 util_curlmime_close(CurlMimeObject *self)
 {
     curl_mime *mime = self->mime;
-    int owns_mime = self->owns_mime;
+    int owns_mime = self->parent == NULL;
 
     curlmime_detach_if_pinned(self);
 
@@ -773,7 +802,9 @@ do_curlmime_clear(CurlMimeObject *self)
     Py_CLEAR(self->parts);
     Py_CLEAR(self->submimes);
     Py_CLEAR(self->data_cb_owners);
+#ifdef PYCURL_MIME_NEEDS_CURL
     Py_CLEAR(self->curl);
+#endif
     return 0;
 }
 
@@ -785,19 +816,14 @@ do_curlmime_finalize(PyObject *op)
 
     /* An attached child is torn down by its parent, and a closed mime has
        nothing left to do. */
-    if (!self->owns_mime) {
+    if (self->mime == NULL || self->parent != NULL) {
         PYCURL_END_SAVE_EXC
         return;
     }
 
-    /* Only the mime the transfer is using needs refusing, because freeing it
-       would clear CURLOPT_MIMEPOST on a live handle. That mime is kept alive by
-       curl->mimepost_obj, so it only reaches here through an explicit __del__().
-       An unattached mime is in a reference cycle with its parts, so the GC can
-       free it during any perform, and refusing that would drop the user's free
-       callback. */
-    if (self->curl != NULL && self->curl->mimepost_obj == op &&
-        check_curl_state(self->curl, PYCURL_REQUIRE_NOT_RUNNING, "__del__") != 0) {
+    /* Its Curl holds the mime that is being sent, so only an explicit
+       __del__() gets here then. */
+    if (curlmime_check_not_running(self, "__del__") != 0) {
         PyErr_WriteUnraisable(op);
     } else if (util_curlmime_close(self) < 0) {
         PyErr_WriteUnraisable(op);
@@ -847,7 +873,7 @@ resurrected:
 static PyObject *
 do_curlmime_close(CurlMimeObject *self, PyObject *Py_UNUSED(ignored))
 {
-    if (self->curl != NULL && check_curl_state(self->curl, PYCURL_REQUIRE_NOT_RUNNING, "close") != 0) {
+    if (curlmime_check_not_running(self, "close") != 0) {
         return NULL;
     }
 
@@ -983,7 +1009,7 @@ curlmime_validate_data_arg(PyObject *obj)
 }
 
 static int
-curlmime_validate_file_arg(CurlMimeObject *self, PyObject *obj, const char *name)
+curlmime_validate_file_arg(PyObject *obj, const char *name)
 {
     FILE *fp;
     char *path;
@@ -1005,7 +1031,7 @@ curlmime_validate_file_arg(CurlMimeObject *self, PyObject *obj, const char *name
     fp = fopen(path, "rb");
     Py_XDECREF(encoded_obj);
     if (fp == NULL) {
-        curlmime_set_error(self != NULL ? self->curl : NULL, CURLE_READ_ERROR);
+        curlmime_set_error(CURLE_READ_ERROR);
         return -1;
     }
     fclose(fp);
@@ -1031,8 +1057,7 @@ curlmime_validate_headers_arg(PyObject *obj)
 }
 
 static int
-curlmime_validate_builder_args(CurlMimeObject *self,
-    PyObject *name_obj,
+curlmime_validate_builder_args(PyObject *name_obj,
     PyObject *data_obj,
     PyObject *file_obj,
     PyObject *filename_obj,
@@ -1052,7 +1077,7 @@ curlmime_validate_builder_args(CurlMimeObject *self,
     if (curlmime_validate_data_arg(data_obj) != 0) {
         return -1;
     }
-    if (curlmime_validate_file_arg(self, file_obj, "file") != 0) {
+    if (curlmime_validate_file_arg(file_obj, "file") != 0) {
         return -1;
     }
     if (curlmime_validate_text_arg(filename_obj, "filename") != 0) {
@@ -1161,7 +1186,7 @@ do_curlmime_add(CurlMimeObject *self, PyObject *args, PyObject *kwds)
         return NULL;
     }
 
-    if (curlmime_validate_builder_args(self, name_obj, data_obj, file_obj, filename_obj,
+    if (curlmime_validate_builder_args(name_obj, data_obj, file_obj, filename_obj,
             content_type_obj, headers_obj, encoder_obj) != 0)
     {
         return NULL;
@@ -1200,7 +1225,7 @@ do_curlmime_add_field(CurlMimeObject *self, PyObject *args, PyObject *kwds)
         return NULL;
     }
 
-    if (curlmime_validate_builder_args(self, name_obj, value_obj, NULL, NULL,
+    if (curlmime_validate_builder_args(name_obj, value_obj, NULL, NULL,
             content_type_obj, headers_obj, encoder_obj) != 0)
     {
         return NULL;
@@ -1240,7 +1265,7 @@ do_curlmime_add_file(CurlMimeObject *self, PyObject *args, PyObject *kwds)
         return NULL;
     }
 
-    if (curlmime_validate_builder_args(self, name_obj, NULL, path_obj, filename_obj,
+    if (curlmime_validate_builder_args(name_obj, NULL, path_obj, filename_obj,
             content_type_obj, headers_obj, encoder_obj) != 0)
     {
         return NULL;
@@ -1312,7 +1337,11 @@ do_curlmime_add_multipart(CurlMimeObject *self, PyObject *args, PyObject *kwds)
         }
     }
 
+#ifdef PYCURL_MIME_NEEDS_CURL
     child_obj = PyObject_CallFunctionObjArgs((PyObject *)p_CurlMime_Type, (PyObject *)self->curl, NULL);
+#else
+    child_obj = PyObject_CallNoArgs((PyObject *)p_CurlMime_Type);
+#endif
     if (child_obj == NULL) {
         goto error;
     }
@@ -1564,7 +1593,7 @@ do_curlmimepart_name(CurlMimePartObject *self, PyObject *arg)
     res = (int)curl_mime_name(self->part, name);
     Py_XDECREF(encoded_obj);
     if (res != CURLE_OK) {
-        curlmime_set_error(self->mime != NULL ? self->mime->curl : NULL, res);
+        curlmime_set_error(res);
         return NULL;
     }
 
@@ -1582,7 +1611,7 @@ curlmimepart_content_replaced(CurlMimePartObject *self, int res)
         return NULL;
     }
     if (res != CURLE_OK) {
-        curlmime_set_error(self->mime != NULL ? self->mime->curl : NULL, res);
+        curlmime_set_error(res);
         return NULL;
     }
 
@@ -1688,10 +1717,6 @@ do_curlmimepart_data_cb(CurlMimePartObject *self, PyObject *args, PyObject *kwds
         PyErr_SetString(PyExc_TypeError, "free must be callable or None");
         return NULL;
     }
-    if (self->mime->data_cb_owners == NULL) {
-        PyErr_SetString(ErrorObject, "data_cb() cannot attach to a closed mime object");
-        return NULL;
-    }
 
     owner = curlmime_data_cb_owner_new(read_cb, seek_cb, free_cb, userdata);
     if (owner == NULL) {
@@ -1718,7 +1743,7 @@ do_curlmimepart_data_cb(CurlMimePartObject *self, PyObject *args, PyObject *kwds
         }
         curlmime_data_cb_owner_release_libcurl_ref(owner, 0);
         Py_DECREF(owner);
-        curlmime_set_error(self->mime != NULL ? self->mime->curl : NULL, res);
+        curlmime_set_error(res);
         return NULL;
     }
 
@@ -1780,7 +1805,7 @@ do_curlmimepart_filename(CurlMimePartObject *self, PyObject *arg)
     res = (int)curl_mime_filename(self->part, name);
     Py_XDECREF(encoded_obj);
     if (res != CURLE_OK) {
-        curlmime_set_error(self->mime != NULL ? self->mime->curl : NULL, res);
+        curlmime_set_error(res);
         return NULL;
     }
 
@@ -1806,7 +1831,7 @@ do_curlmimepart_type(CurlMimePartObject *self, PyObject *arg)
     res = (int)curl_mime_type(self->part, type);
     Py_XDECREF(encoded_obj);
     if (res != CURLE_OK) {
-        curlmime_set_error(self->mime != NULL ? self->mime->curl : NULL, res);
+        curlmime_set_error(res);
         return NULL;
     }
 
@@ -1832,7 +1857,7 @@ do_curlmimepart_encoder(CurlMimePartObject *self, PyObject *arg)
     res = (int)curl_mime_encoder(self->part, encoding);
     Py_XDECREF(encoded_obj);
     if (res != CURLE_OK) {
-        curlmime_set_error(self->mime != NULL ? self->mime->curl : NULL, res);
+        curlmime_set_error(res);
         return NULL;
     }
 
@@ -1859,7 +1884,7 @@ do_curlmimepart_headers(CurlMimePartObject *self, PyObject *arg)
         if (slist != NULL) {
             curl_slist_free_all(slist);
         }
-        curlmime_set_error(self->mime != NULL ? self->mime->curl : NULL, res);
+        curlmime_set_error(res);
         return NULL;
     }
 
@@ -1886,26 +1911,18 @@ do_curlmimepart_subparts(CurlMimePartObject *self, PyObject *arg)
         PyErr_SetString(PyExc_ValueError, "subparts() received a closed mime object");
         return NULL;
     }
-    if (submime->curl != self->mime->curl) {
-        PyErr_SetString(PyExc_ValueError, "subparts() requires both mime objects to use the same Curl handle");
+    /* libcurl accepts the same mime again in the same part. */
+    if (self->submime == arg) {
+        Py_RETURN_NONE;
+    }
+#if LIBCURL_VERSION_NUM < MAKE_LIBCURL_VERSION(8, 24, 0)
+    /* libcurl reads freed memory if the mime is nested in the old content.
+       Fixed in 8.24.0: https://github.com/curl/curl/pull/24047 */
+    if (submime->parent != NULL) {
+        curlmime_set_error(CURLE_BAD_FUNCTION_ARGUMENT);
         return NULL;
     }
-    if (submime == self->mime) {
-        PyErr_SetString(PyExc_ValueError, "subparts() does not accept the parent mime object");
-        return NULL;
-    }
-    if (!submime->owns_mime) {
-        PyErr_SetString(PyExc_ValueError, "subparts() received a mime object already attached as subparts");
-        return NULL;
-    }
-    if (submime->curl != NULL && submime->curl->mimepost_obj == (PyObject *)submime) {
-        PyErr_SetString(PyExc_ValueError, "subparts() received a mime object currently set as MIMEPOST");
-        return NULL;
-    }
-    if (self->mime->submimes == NULL) {
-        PyErr_SetString(ErrorObject, "subparts() cannot attach to a closed mime object");
-        return NULL;
-    }
+#endif
     if (PyList_Append(self->mime->submimes, (PyObject *)submime) != 0) {
         return NULL;
     }
@@ -1922,10 +1939,10 @@ do_curlmimepart_subparts(CurlMimePartObject *self, PyObject *arg)
             curlmime_mark_closed((CurlMimeObject *)self->submime);
         }
 #endif
-        curlmime_set_error(self->mime != NULL ? self->mime->curl : NULL, res);
+        curlmime_set_error(res);
         return NULL;
     }
-    submime->owns_mime = 0;
+    submime->parent = self->mime;
     if (curlmimepart_drop_submime(self) != 0) {
         return NULL;
     }

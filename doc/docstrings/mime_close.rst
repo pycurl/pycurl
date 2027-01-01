@@ -11,7 +11,7 @@ A subclass overriding ``__del__`` must call ``super().__del__()``, otherwise
 the ``free`` callbacks of its parts may not run.
 
 ``close()`` may not be called while ``perform()`` is running on the ``Curl``
-handle the mime belongs to. Doing so raises ``pycurl.error``.
+handle the mime is set on. Doing so raises ``pycurl.error``.
 
 .. _curl_mime_free:
     https://curl.se/libcurl/c/curl_mime_free.html

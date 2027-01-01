@@ -101,6 +101,93 @@ def test_mime_lifecycle_and_context_manager():
         assert second.closed
 
 
+@util.min_libcurl(7, 87, 0)
+@pytest.mark.parametrize("args", [(), (None,)])
+def test_mime_without_curl_is_sent(app, curl, args):
+    mime = pycurl.CurlMime(*args)
+    mime.add_field("field", "value")
+    curl.setopt(pycurl.MIMEPOST, mime)
+    assert _perform_json(curl, f"{app}/postfields") == {"field": "value"}
+
+
+def test_mime_rejects_other_objects_as_curl():
+    with pytest.raises(TypeError, match="curl must be a Curl object"):
+        pycurl.CurlMime("curl")
+
+
+@util.min_libcurl(7, 87, 0)
+def test_mime_outlives_its_curl(app, curl):
+    other = pycurl.Curl()
+    mime = pycurl.CurlMime(other)
+    other.setopt(pycurl.MIMEPOST, mime)
+    other_ref = weakref.ref(other)
+    with pytest.raises(pycurl.error):
+        curl.setopt(pycurl.MIMEPOST, mime)
+
+    del other
+    assert other_ref() is None
+    mime.add_field("field", "value")
+    curl.setopt(pycurl.MIMEPOST, mime)
+    assert _perform_json(curl, f"{app}/postfields") == {"field": "value"}
+
+
+def test_mime_refuses_changes_while_it_is_sent(app, curl):
+    mime = pycurl.CurlMime(curl)
+    curl.setopt(pycurl.MIMEPOST, mime)
+    curl.duphandle().close()
+    nested = mime.add_multipart(name="nested")
+    calls = (
+        mime.addpart,
+        mime.close,
+        nested.addpart,
+        nested.close,
+        lambda: pycurl.CurlMime(curl),
+    )
+    refused = set()
+
+    def write(_data):
+        for call in calls:
+            try:
+                call()
+            except pycurl.error:
+                refused.add(call)
+
+    curl.setopt(pycurl.URL, f"{app}/postfields")
+    curl.setopt(pycurl.WRITEFUNCTION, write)
+    curl.perform()
+    assert refused == set(calls)
+
+
+def test_released_mimes_can_be_closed_during_a_transfer(app, curl):
+    unset, reset, mime, replaced = (pycurl.CurlMime(curl) for _ in range(4))
+    curl.setopt(pycurl.MIMEPOST, unset)
+    curl.unsetopt(pycurl.MIMEPOST)
+    curl.setopt(pycurl.MIMEPOST, reset)
+    curl.reset()
+    curl.setopt(pycurl.MIMEPOST, mime)
+    part = mime.addpart()
+    part.subparts(replaced)
+    part.data(b"value")
+
+    def write(_data):
+        for released in (unset, reset, replaced):
+            released.close()
+
+    curl.setopt(pycurl.URL, f"{app}/postfields")
+    curl.setopt(pycurl.WRITEFUNCTION, write)
+    curl.perform()
+    assert unset.closed and reset.closed
+
+
+def test_mime_error_text_after_failed_transfer(curl):
+    mime = pycurl.CurlMime(curl)
+    curl.setopt(pycurl.URL, "bogus://localhost")
+    with pytest.raises(pycurl.error):
+        curl.perform()
+    with pytest.raises(pycurl.error, match="bad argument"):
+        mime.addpart().encoder("bogus")
+
+
 def test_mime_is_weakref_able(curl):
     mime = pycurl.CurlMime(curl)
     ref = weakref.ref(mime)
@@ -143,21 +230,23 @@ def test_mimepost_setopt_pins_mime_until_unset():
         curl.close()
 
 
-def test_mimepost_setopt_requires_same_curl_handle():
-    with pycurl.Curl() as curl1, pycurl.Curl() as curl2:
-        mime = pycurl.CurlMime(curl1)
-        with pytest.raises(ValueError, match="this Curl handle"):
-            curl2.setopt(pycurl.MIMEPOST, mime)
+def test_rejected_mimepost_keeps_httppost(app, curl):
+    with pytest.warns(DeprecationWarning, match="HTTPPOST is deprecated"):
+        curl.setopt(pycurl.HTTPPOST, [("field", "value")])
+    parent = pycurl.CurlMime(curl)
+    with pytest.raises(pycurl.error):
+        curl.setopt(pycurl.MIMEPOST, parent.add_multipart())
+
+    assert _perform_json(curl, f"{app}/postfields") == {"field": "value"}
 
 
-def test_mimepost_setopt_rejects_attached_submime():
-    with pycurl.Curl() as curl:
-        parent = pycurl.CurlMime(curl)
-        child = pycurl.CurlMime(curl)
-        parent.addpart().subparts(child)
-
-        with pytest.raises(ValueError, match="already attached as subparts"):
-            curl.setopt(pycurl.MIMEPOST, child)
+def test_closed_mime_is_rejected(curl):
+    mime = pycurl.CurlMime(curl)
+    mime.close()
+    with pytest.raises(ValueError, match="closed mime object"):
+        curl.setopt(pycurl.MIMEPOST, mime)
+    with pytest.raises(ValueError, match="closed mime object"):
+        pycurl.CurlMime(curl).addpart().subparts(mime)
 
 
 def test_mime_close_clears_mimepost_pin():
@@ -702,7 +791,7 @@ def test_mimepart_replaced_content_closes_its_subparts(
 def test_mimepart_failed_subparts_closes_freed_subparts(curl):
     parent = pycurl.CurlMime(curl)
     child = pycurl.CurlMime(curl)
-    part = parent.add_multipart().addpart()
+    part = parent.addpart()
     part.subparts(child)
 
     with pytest.raises(pycurl.error):
@@ -721,24 +810,19 @@ def test_mimepart_attached_subparts_stay_usable():
         assert not child.closed
 
 
-def test_mime_subparts_requires_same_curl_handle():
-    with pycurl.Curl() as curl1, pycurl.Curl() as curl2:
-        parent = pycurl.CurlMime(curl1)
-        child = pycurl.CurlMime(curl2)
-
-        part = parent.addpart()
-        with pytest.raises(ValueError, match="same Curl handle"):
-            part.subparts(child)
-
-
 def test_mime_subparts_rejects_already_attached_mime():
     with pycurl.Curl() as curl:
         parent1 = pycurl.CurlMime(curl)
         parent2 = pycurl.CurlMime(curl)
         child = pycurl.CurlMime(curl)
 
-        parent1.addpart().subparts(child)
-        with pytest.raises(ValueError, match="already attached"):
+        part = parent1.addpart()
+        part.subparts(child)
+        part.subparts(child)
+        with pytest.raises(pycurl.error):
+            part.subparts(child.add_multipart())
+        assert not child.closed
+        with pytest.raises(pycurl.error):
             parent2.addpart().subparts(child)
 
 
@@ -748,7 +832,7 @@ def test_mime_subparts_rejects_mimepost_pinned_mime():
         child = pycurl.CurlMime(curl)
         curl.setopt(pycurl.MIMEPOST, child)
 
-        with pytest.raises(ValueError, match="currently set as MIMEPOST"):
+        with pytest.raises(pycurl.error):
             parent.addpart().subparts(child)
 
 

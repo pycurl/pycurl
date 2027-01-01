@@ -1,9 +1,11 @@
 import gc
 import logging
 import weakref
-import pytest
-import pycurl
 from io import BytesIO
+
+import pytest
+
+import pycurl
 
 from . import util
 from .util import LiveTracker, gc_collect_hard
@@ -469,8 +471,6 @@ def test_mimepost_cycle_gc_without_explicit_close():
     mime = tr.track("mime", pycurl.CurlMime(curl))
     mime.add_field("field", "value")
     curl.setopt(pycurl.MIMEPOST, mime)
-
-    # Curl <-> CurlMime already form a cycle via MIMEPOST pin + mime.curl.
 
     curl = None
     mime = None

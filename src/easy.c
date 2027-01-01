@@ -101,6 +101,23 @@ util_curlhttppost_update(CurlObject *obj, struct curl_httppost *httppost, PyObje
     return 0;
 }
 
+#ifdef HAVE_CURL_MIME
+PYCURL_INTERNAL void
+util_curlmimepost_update(CurlObject *self, CurlMimeObject *mime)
+{
+    CurlMimeObject *old = (CurlMimeObject *)self->mimepost_obj;
+
+    /* A duplicate holds the mime of the original. */
+    if (old != NULL && old->mimepost_curl == self) {
+        old->mimepost_curl = NULL;
+    }
+    if (mime != NULL) {
+        mime->mimepost_curl = self;
+    }
+    Py_XSETREF(self->mimepost_obj, Py_XNewRef((PyObject *)mime));
+}
+#endif
+
 PYCURL_INTERNAL void
 do_curlhttppost_dealloc(CurlHttppostObject *self) {
     if (self->httppost != NULL) {
@@ -674,8 +691,7 @@ util_curl_xdecref(CurlObject *self, int flags, CURL *handle)
         if (self->mimepost_obj != NULL && handle != NULL) {
             (void)curl_easy_setopt(handle, CURLOPT_MIMEPOST, NULL);
         }
-        /* Decrement refcounts for mimepost object. */
-        Py_CLEAR(self->mimepost_obj);
+        util_curlmimepost_update(self, NULL);
     }
 #endif
 

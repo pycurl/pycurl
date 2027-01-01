@@ -219,6 +219,11 @@ pycurl_inet_ntop (int family, void *addr, char *string, size_t string_size);
 #include <curl/websockets.h>
 #endif
 
+/* Before 7.87.0 a mime uses the easy handle it was created with. */
+#if LIBCURL_VERSION_NUM < MAKE_LIBCURL_VERSION(7, 87, 0)
+#define PYCURL_MIME_NEEDS_CURL
+#endif
+
 #if LIBCURL_VERSION_NUM >= MAKE_LIBCURL_VERSION(8, 17, 0)
 #define HAVE_CURL_MULTI_NOTIFY
 #endif
@@ -669,12 +674,18 @@ typedef struct CurlShareObject {
 typedef struct CurlMimeObject {
     PyObject_HEAD
     PyObject *weakreflist;
+#ifdef PYCURL_MIME_NEEDS_CURL
     struct CurlObject *curl;
+#endif
+    /* Borrowed, the Curl this mime is set on. */
+    struct CurlObject *mimepost_curl;
+    /* Borrowed, the mime this one is attached to with subparts(). */
+    struct CurlMimeObject *parent;
     curl_mime *mime;
     PyObject *parts;
+    /* The mimes that belong to parts of this one, attached with subparts(). */
     PyObject *submimes;
     PyObject *data_cb_owners;
-    int owns_mime;
 } CurlMimeObject;
 
 typedef struct CurlMimePartObject {
@@ -684,6 +695,9 @@ typedef struct CurlMimePartObject {
     PyObject *data_cb_owner;
     PyObject *submime;
 } CurlMimePartObject;
+
+PYCURL_INTERNAL void
+util_curlmimepost_update(CurlObject *self, CurlMimeObject *mime);
 
 PYCURL_INTERNAL void
 curlmime_duphandle_incref_data_cb_owners(PyObject *mime_obj);

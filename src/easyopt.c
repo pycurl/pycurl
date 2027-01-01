@@ -188,7 +188,7 @@ PYCURL_IGNORE_DEPRECATED_END
     case CURLOPT_MIMEPOST:
         if ((res = curl_easy_setopt(self->handle, CURLOPT_MIMEPOST, NULL)) != CURLE_OK)
             goto error;
-        Py_CLEAR(self->mimepost_obj);
+        util_curlmimepost_update(self, NULL);
         break;
 #endif
 #ifdef HAVE_CURLOPT_CURLU
@@ -1265,7 +1265,6 @@ static PyObject *
 do_curl_setopt_mimepost(CurlObject *self, PyObject *obj)
 {
     CurlMimeObject *mime;
-    PyObject *old_mimepost_obj;
     int res;
 
     if (!PyObject_TypeCheck(obj, p_CurlMime_Type)) {
@@ -1278,40 +1277,15 @@ do_curl_setopt_mimepost(CurlObject *self, PyObject *obj)
         PyErr_SetString(PyExc_ValueError, "setopt(option=MIMEPOST) received a closed mime object");
         return NULL;
     }
-    if (!mime->owns_mime) {
-        PyErr_SetString(PyExc_ValueError, "setopt(option=MIMEPOST) received a mime object already attached as subparts");
-        return NULL;
-    }
-    if (mime->curl != self) {
-        PyErr_SetString(PyExc_ValueError, "setopt(option=MIMEPOST) requires a CurlMime created with this Curl handle");
-        return NULL;
-    }
 
-    /*
-     * CURLOPT_HTTPPOST and CURLOPT_MIMEPOST are mutually exclusive in libcurl.
-     * Unset the form first: libcurl has to stop pointing at it before
-     * curl_formfree() runs, and unsetting it later would clear the new mime.
-     */
-    if (self->httppost != NULL) {
-        PYCURL_IGNORE_DEPRECATED_BEGIN
-        res = curl_easy_setopt(self->handle, CURLOPT_HTTPPOST, NULL);
-        PYCURL_IGNORE_DEPRECATED_END
-        if (res != CURLE_OK) {
-            CURLERROR_RETVAL();
-        }
-    }
-
+    /* The last of HTTPPOST and MIMEPOST wins in libcurl, so an earlier form is
+     * not unset. It has to stay alive while libcurl points to it. */
     res = curl_easy_setopt(self->handle, CURLOPT_MIMEPOST, mime->mime);
     if (res != CURLE_OK) {
         CURLERROR_RETVAL();
     }
 
-    old_mimepost_obj = self->mimepost_obj;
-    Py_INCREF(obj);
-    self->mimepost_obj = obj;
-    Py_XDECREF(old_mimepost_obj);
-
-    util_curl_xdecref(self, PYCURL_MEMGROUP_HTTPPOST, NULL);
+    util_curlmimepost_update(self, mime);
 
     Py_RETURN_NONE;
 }
